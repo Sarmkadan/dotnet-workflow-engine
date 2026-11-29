@@ -34,6 +34,8 @@
   <ItemGroup>
     <Compile Remove="examples/**" />
     <Compile Remove="tests/**" />
+    <Content Remove="examples/**;tests/**" />
+    <None Remove="examples/**;tests/**" />
     <Compile Remove="dotnet-workflow-engine.Benchmarks/**" />
     <Content Remove="dotnet-workflow-engine.Benchmarks/**" />
     <None Remove="dotnet-workflow-engine.Benchmarks/**" />
