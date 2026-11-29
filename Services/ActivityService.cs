@@ -18,6 +18,7 @@ public class ActivityService
 {
     private readonly Dictionary<string, IActivityHandler> _handlers = new();
     private readonly RetryPolicyService _retryPolicyService;
+    private readonly CircuitBreakerService? _circuitBreaker;
 
     /// <summary>
     /// Interface for activity handlers.
@@ -37,12 +38,17 @@ public class ActivityService
     /// Initializes the activity service.
     /// </summary>
     /// <param name="retryPolicyService">The retry policy service used to build retry configurations.</param>
+    /// <param name="circuitBreaker">
+    /// The optional circuit breaker that guards handler invocations, keyed by <see cref="Activity.HandlerType"/>.
+    /// When <see langword="null"/>, activities execute without circuit protection.
+    /// </param>
     /// <exception cref="ArgumentNullException">Thrown when retry policy service is null.</exception>
-    public ActivityService(RetryPolicyService retryPolicyService)
+    public ActivityService(RetryPolicyService retryPolicyService, CircuitBreakerService? circuitBreaker = null)
     {
         ArgumentNullException.ThrowIfNull(retryPolicyService);
 
         _retryPolicyService = retryPolicyService;
+        _circuitBreaker = circuitBreaker;
     }
 
     /// <summary>
@@ -75,10 +81,17 @@ public class ActivityService
     /// <c>MaxAttempts * TimeoutSeconds</c> plus retry delays, not a single
     /// <c>TimeoutSeconds</c> window. Callers who need to bound the total execution time must
     /// impose their own outer cancellation/timeout around this call.
+    /// <para>
+    /// When a circuit breaker is configured, it sits outside the retry loop: an open circuit rejects the activity
+    /// before any attempt is made, and the whole retry sequence counts as one outcome (a final failure or timeout
+    /// is one failure, regardless of how many attempts were made).
+    /// </para>
     /// </remarks>
     /// <exception cref="ArgumentNullException">Thrown when <paramref name="activity"/> or <paramref name="context"/> is null.</exception>
     /// <exception cref="ValidationException">Thrown if activity validation fails.</exception>
-    /// <exception cref="ActivityException">Thrown if execution fails after all retries.</exception>
+    /// <exception cref="ActivityException">
+    /// Thrown if execution fails after all retries, or if the handler's circuit is open and the call is rejected.
+    /// </exception>
     public virtual async Task<ActivityResult> ExecuteAsync(Activity activity, ExecutionContext context)
     {
         ArgumentNullException.ThrowIfNull(activity);
@@ -92,8 +105,44 @@ public class ActivityService
             throw new ValidationException("Invalid activity configuration", errors, activity.Name);
         }
 
-        var result = new ActivityResult(activity.Id);
         var retryConfig = BuildRetryConfig(activity);
+
+        if (_circuitBreaker is null || !IsCircuitGuarded(activity, context))
+        {
+            return await ExecuteWithRetriesAsync(activity, context, retryConfig);
+        }
+
+        try
+        {
+            return await _circuitBreaker.ExecuteAsync(
+                activity.HandlerType!,
+                () => ExecuteWithRetriesAsync(activity, context, retryConfig),
+                static result => result.Status is ActivityStatus.Failed or ActivityStatus.Timeout);
+        }
+        catch (CircuitOpenException ex)
+        {
+            throw new ActivityException(ex.Message, activity.Id, 0, context.CorrelationId, ex);
+        }
+    }
+
+    /// <summary>
+    /// Determines whether an activity invokes a registered handler and therefore must pass through the circuit breaker.
+    /// Gateways, skipped activities, and activities without a registered handler bypass the breaker so they neither
+    /// consume a half-open probe slot nor count as target failures.
+    /// </summary>
+    private bool IsCircuitGuarded(Activity activity, ExecutionContext context) =>
+        !activity.IsGateway()
+        && activity.RequiresHandler()
+        && !string.IsNullOrEmpty(activity.HandlerType)
+        && _handlers.ContainsKey(activity.HandlerType)
+        && (activity.ConditionExpression is null || EvaluateCondition(activity.ConditionExpression, context));
+
+    /// <summary>
+    /// Runs the activity's attempts under its retry policy until it succeeds, is skipped, times out, or exhausts retries.
+    /// </summary>
+    private async Task<ActivityResult> ExecuteWithRetriesAsync(Activity activity, ExecutionContext context, Models.RetryPolicyConfig retryConfig)
+    {
+        var result = new ActivityResult(activity.Id);
 
         int attemptNumber = 0;
         while (attemptNumber < retryConfig.MaxAttempts)
