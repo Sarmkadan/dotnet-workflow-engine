@@ -3,10 +3,12 @@
 // CTO & Software Architect
 // =============================================================================
 
+using DotNetWorkflowEngine.Configuration;
 using DotNetWorkflowEngine.Data.Context;
 using DotNetWorkflowEngine.Services;
 using DotNetWorkflowEngine.Utilities;
 using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.DependencyInjection.Extensions;
 using Microsoft.Extensions.Options;
 using FluentValidation;
 
@@ -37,6 +39,8 @@ public static class ServiceCollection
 
         // Register services
         services.AddSingleton<RetryPolicyService>();
+        services.TryAddSingleton(new CircuitBreakerOptions());
+        services.AddSingleton<CircuitBreakerService>();
         services.AddSingleton<AuditService>();
         services.AddSingleton<ActivityService>();
         services.AddSingleton<WorkflowDefinitionService>();
@@ -86,6 +90,8 @@ public static class ServiceCollection
 
         // Register services
         services.AddSingleton<RetryPolicyService>();
+        services.TryAddSingleton(new CircuitBreakerOptions());
+        services.AddSingleton<CircuitBreakerService>();
         services.AddSingleton<AuditService>();
         services.AddSingleton<ActivityService>();
         services.AddSingleton<WorkflowDefinitionService>();
