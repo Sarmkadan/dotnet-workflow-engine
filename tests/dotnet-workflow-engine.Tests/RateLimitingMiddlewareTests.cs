@@ -15,6 +15,7 @@ using DotNetWorkflowEngine.Middleware;
 using FluentAssertions;
 using Microsoft.AspNetCore.Http;
 using Microsoft.Extensions.Logging;
+using Microsoft.Extensions.Logging.Abstractions;
 using Moq;
 using Xunit;
 
@@ -26,6 +27,7 @@ namespace DotNetWorkflowEngine.Tests.Middleware;
 public class RateLimitingMiddlewareTests
 {
     private readonly Mock<ILogger<RateLimitingMiddleware>> _loggerMock = new();
+    private readonly ILogger<RateLimitingMiddlewareTests> _logger = NullLogger<RateLimitingMiddlewareTests>.Instance;
     private readonly global::DotNetWorkflowEngine.Middleware.RateLimitConfig _testConfig;
 
     public RateLimitingMiddlewareTests()
@@ -72,6 +74,8 @@ public class RateLimitingMiddlewareTests
     [Fact]
     public async Task InvokeAsync_RequestUnderLimit_PassesThrough()
     {
+        _logger.LogInformation("Starting {TestName}", nameof(InvokeAsync_RequestUnderLimit_PassesThrough));
+
         // Arrange
         var nextMock = new Mock<RequestDelegate>();
         var middleware = new RateLimitingMiddleware(nextMock.Object, _loggerMock.Object, _testConfig);
@@ -84,11 +88,15 @@ public class RateLimitingMiddlewareTests
         // Assert
         nextMock.Verify(n => n.Invoke(context), Times.Once);
         context.Response.StatusCode.Should().Be(200);
+
+        _logger.LogInformation("Completed {TestName} with status {StatusCode}", nameof(InvokeAsync_RequestUnderLimit_PassesThrough), context.Response.StatusCode);
     }
 
     [Fact]
     public async Task InvokeAsync_RequestOverLimit_Returns429AndShortCircuitsPipeline()
     {
+        _logger.LogInformation("Starting {TestName} with MaxRequests {MaxRequests}", nameof(InvokeAsync_RequestOverLimit_Returns429AndShortCircuitsPipeline), _testConfig.MaxRequests);
+
         // Arrange
         var nextMock = new Mock<RequestDelegate>();
         var middleware = new RateLimitingMiddleware(nextMock.Object, _loggerMock.Object, _testConfig);
@@ -113,6 +121,8 @@ public class RateLimitingMiddlewareTests
         // Assert
         context.Response.StatusCode.Should().Be((int)HttpStatusCode.TooManyRequests);
 
+        _logger.LogWarning("Request to {Path} exceeded limit of {MaxRequests}; expected 429 short-circuit", context.Request.Path, _testConfig.MaxRequests);
+
         // Critical: Verify next delegate was NEVER invoked (short-circuit)
         nextMock.Verify(n => n.Invoke(context), Times.Never);
 
@@ -123,11 +133,15 @@ public class RateLimitingMiddlewareTests
         context.Response.Headers["X-RateLimit-Limit"].ToString().Should().Be("5");
         context.Response.Headers.Should().ContainKey("X-RateLimit-Remaining");
         context.Response.Headers["X-RateLimit-Remaining"].ToString().Should().Be("0");
+
+        _logger.LogInformation("Completed {TestName} with status {StatusCode}", nameof(InvokeAsync_RequestOverLimit_Returns429AndShortCircuitsPipeline), context.Response.StatusCode);
     }
 
     [Fact]
     public async Task InvokeAsync_LimitIsPerClient_KeyedByUser()
     {
+        _logger.LogInformation("Starting {TestName}", nameof(InvokeAsync_LimitIsPerClient_KeyedByUser));
+
         // Arrange
         var nextMock = new Mock<RequestDelegate>();
         var middleware = new RateLimitingMiddleware(nextMock.Object, _loggerMock.Object, _testConfig);
@@ -153,11 +167,15 @@ public class RateLimitingMiddlewareTests
         // Assert
         nextMock.Verify(n => n.Invoke(user2Context), Times.Once);
         user2Context.Response.StatusCode.Should().Be(200); // Should pass through
+
+        _logger.LogInformation("Completed {TestName} with status {StatusCode}", nameof(InvokeAsync_LimitIsPerClient_KeyedByUser), user2Context.Response.StatusCode);
     }
 
     [Fact]
     public async Task InvokeAsync_LimitIsPerClient_KeyedByApiKey()
     {
+        _logger.LogInformation("Starting {TestName}", nameof(InvokeAsync_LimitIsPerClient_KeyedByApiKey));
+
         // Arrange
         var nextMock = new Mock<RequestDelegate>();
         var middleware = new RateLimitingMiddleware(nextMock.Object, _loggerMock.Object, _testConfig);
@@ -183,11 +201,15 @@ public class RateLimitingMiddlewareTests
         // Assert
         nextMock.Verify(n => n.Invoke(apiKey2Context), Times.Once);
         apiKey2Context.Response.StatusCode.Should().Be(200); // Should pass through
+
+        _logger.LogInformation("Completed {TestName} with status {StatusCode}", nameof(InvokeAsync_LimitIsPerClient_KeyedByApiKey), apiKey2Context.Response.StatusCode);
     }
 
     [Fact]
     public async Task InvokeAsync_LimitIsPerClient_KeyedByIpAddress()
     {
+        _logger.LogInformation("Starting {TestName}", nameof(InvokeAsync_LimitIsPerClient_KeyedByIpAddress));
+
         // Arrange
         var nextMock = new Mock<RequestDelegate>();
         var middleware = new RateLimitingMiddleware(nextMock.Object, _loggerMock.Object, _testConfig);
@@ -213,11 +235,15 @@ public class RateLimitingMiddlewareTests
         // Assert
         nextMock.Verify(n => n.Invoke(ip2Context), Times.Once);
         ip2Context.Response.StatusCode.Should().Be(200); // Should pass through
+
+        _logger.LogInformation("Completed {TestName} with status {StatusCode}", nameof(InvokeAsync_LimitIsPerClient_KeyedByIpAddress), ip2Context.Response.StatusCode);
     }
 
     [Fact]
     public async Task InvokeAsync_ConcurrentRequests_FromDifferentClients_AreTrackedIndependently()
     {
+        _logger.LogInformation("Starting {TestName} with {ClientCount} clients", nameof(InvokeAsync_ConcurrentRequests_FromDifferentClients_AreTrackedIndependently), 10);
+
         // Arrange
         var nextMock = new Mock<RequestDelegate>();
         var middleware = new RateLimitingMiddleware(nextMock.Object, _loggerMock.Object, _testConfig);
@@ -246,11 +272,15 @@ public class RateLimitingMiddlewareTests
             nextMock.Verify(n => n.Invoke(context), Times.Exactly(3));
             context.Response.StatusCode.Should().Be(200);
         }
+
+        _logger.LogInformation("Completed {TestName}", nameof(InvokeAsync_ConcurrentRequests_FromDifferentClients_AreTrackedIndependently));
     }
 
     [Fact]
     public async Task InvokeAsync_ExemptPaths_BypassRateLimiting()
     {
+        _logger.LogInformation("Starting {TestName}", nameof(InvokeAsync_ExemptPaths_BypassRateLimiting));
+
         // Arrange
         var nextMock = new Mock<RequestDelegate>();
         var middleware = new RateLimitingMiddleware(nextMock.Object, _loggerMock.Object, _testConfig);
@@ -260,6 +290,8 @@ public class RateLimitingMiddlewareTests
 
         foreach (var path in exemptPaths)
         {
+            _logger.LogInformation("Checking exempt path {Path}", path);
+
             // Exhaust rate limit first
             var context = CreateHttpContext();
             context.Request.Path = "/api/test"; // Non-exempt path to consume limit
@@ -284,12 +316,18 @@ public class RateLimitingMiddlewareTests
 
             // Reset for next iteration
             nextMock.Invocations.Clear();
+
+            _logger.LogInformation("Exempt path {Path} passed with status {StatusCode}", path, exemptContext.Response.StatusCode);
         }
+
+        _logger.LogInformation("Completed {TestName}", nameof(InvokeAsync_ExemptPaths_BypassRateLimiting));
     }
 
     [Fact]
     public async Task InvokeAsync_WindowReset_RestoresCapacity()
     {
+        _logger.LogInformation("Starting {TestName} with WindowSeconds {WindowSeconds}", nameof(InvokeAsync_WindowReset_RestoresCapacity), _testConfig.WindowSeconds);
+
         // Arrange
         var nextMock = new Mock<RequestDelegate>();
         var middleware = new RateLimitingMiddleware(nextMock.Object, _loggerMock.Object, _testConfig);
@@ -310,6 +348,8 @@ public class RateLimitingMiddlewareTests
         // Assert - should be rate limited
         context.Response.StatusCode.Should().Be((int)HttpStatusCode.TooManyRequests);
 
+        _logger.LogWarning("Client is rate limited before window reset; simulating reset with a fresh middleware instance");
+
         // Create a new middleware instance with fresh buckets to simulate window reset
         var nextMockReset = new Mock<RequestDelegate>();
         var middlewareReset = new RateLimitingMiddleware(nextMockReset.Object, _loggerMock.Object, _testConfig);
@@ -322,11 +362,15 @@ public class RateLimitingMiddlewareTests
         // Assert - should pass through with full capacity
         nextMockReset.Verify(n => n.Invoke(resetContext), Times.Once);
         resetContext.Response.StatusCode.Should().Be(200);
+
+        _logger.LogInformation("Completed {TestName} with status {StatusCode}", nameof(InvokeAsync_WindowReset_RestoresCapacity), resetContext.Response.StatusCode);
     }
 
     [Fact]
     public async Task InvokeAsync_AddsRateLimitHeadersToAllResponses()
     {
+        _logger.LogInformation("Starting {TestName}", nameof(InvokeAsync_AddsRateLimitHeadersToAllResponses));
+
         // Arrange
         var nextMock = new Mock<RequestDelegate>();
         var middleware = new RateLimitingMiddleware(nextMock.Object, _loggerMock.Object, _testConfig);
@@ -366,11 +410,16 @@ public class RateLimitingMiddlewareTests
         context2.Response.Headers["X-RateLimit-Limit"].ToString().Should().Be("5");
         context2.Response.Headers.Should().ContainKey("X-RateLimit-Remaining");
         context2.Response.Headers["X-RateLimit-Remaining"].ToString().Should().Be("0");
+
+        _logger.LogWarning("Rate limited response for {Path} returned 429 with rate limit headers", context2.Request.Path);
+        _logger.LogInformation("Completed {TestName}", nameof(InvokeAsync_AddsRateLimitHeadersToAllResponses));
     }
 
     [Fact]
     public async Task InvokeAsync_UsesCorrectClientIdentifierPriority()
     {
+        _logger.LogInformation("Starting {TestName}", nameof(InvokeAsync_UsesCorrectClientIdentifierPriority));
+
         // Arrange
         var nextMock = new Mock<RequestDelegate>();
         var middleware = new RateLimitingMiddleware(nextMock.Object, _loggerMock.Object, _testConfig);
@@ -411,6 +460,8 @@ public class RateLimitingMiddlewareTests
         // Assert - Should be rate limited because user is same
         userContextSameUser.Response.StatusCode.Should().Be((int)HttpStatusCode.TooManyRequests);
 
+        _logger.LogWarning("Same user with different API key and IP was rate limited; user identity takes precedence");
+
         // 3. Different user should work (different client identifier)
         var differentUserContext = CreateHttpContext(
             userName: "different-user", // Different user
@@ -425,11 +476,15 @@ public class RateLimitingMiddlewareTests
         // Assert - Should pass through because different user
         nextMock.Verify(n => n.Invoke(differentUserContext), Times.Once);
         differentUserContext.Response.StatusCode.Should().Be(200);
+
+        _logger.LogInformation("Completed {TestName} with status {StatusCode}", nameof(InvokeAsync_UsesCorrectClientIdentifierPriority), differentUserContext.Response.StatusCode);
     }
 
     [Fact]
     public async Task InvokeAsync_DefaultConfig_UsesSensibleDefaults()
     {
+        _logger.LogInformation("Starting {TestName}", nameof(InvokeAsync_DefaultConfig_UsesSensibleDefaults));
+
         // Arrange
         var nextMock = new Mock<RequestDelegate>();
         var middleware = new RateLimitingMiddleware(nextMock.Object, _loggerMock.Object, config: null);
@@ -442,11 +497,15 @@ public class RateLimitingMiddlewareTests
         // Assert - should use default values and pass through
         nextMock.Verify(n => n.Invoke(context), Times.Once);
         context.Response.StatusCode.Should().Be(200);
+
+        _logger.LogInformation("Completed {TestName} with status {StatusCode}", nameof(InvokeAsync_DefaultConfig_UsesSensibleDefaults), context.Response.StatusCode);
     }
 
     [Fact]
     public async Task InvokeAsync_MissingXApiKeyHeader_UsesIpAddressAsFallback()
     {
+        _logger.LogInformation("Starting {TestName}", nameof(InvokeAsync_MissingXApiKeyHeader_UsesIpAddressAsFallback));
+
         // Arrange
         var nextMock = new Mock<RequestDelegate>();
         var middleware = new RateLimitingMiddleware(nextMock.Object, _loggerMock.Object, _testConfig);
@@ -456,6 +515,8 @@ public class RateLimitingMiddlewareTests
         // Ensure no API key header is set
         context.Request.Headers.Remove("X-API-Key");
 
+        _logger.LogWarning("No X-API-Key header present; falling back to IP address client identifier");
+
         // Act - Should not throw, should use IP address as fallback
         Func<Task> act = async () => await middleware.InvokeAsync(context);
         await act.Should().NotThrowAsync<NullReferenceException>();
@@ -463,11 +524,15 @@ public class RateLimitingMiddlewareTests
         // Assert - Should pass through (under limit)
         nextMock.Verify(n => n.Invoke(context), Times.Once);
         context.Response.StatusCode.Should().Be(200);
+
+        _logger.LogInformation("Completed {TestName} with status {StatusCode}", nameof(InvokeAsync_MissingXApiKeyHeader_UsesIpAddressAsFallback), context.Response.StatusCode);
     }
 
     [Fact]
     public async Task InvokeAsync_RetryAfterHeader_HasCorrectFormat()
     {
+        _logger.LogInformation("Starting {TestName} with RetryAfterSeconds {RetryAfterSeconds}", nameof(InvokeAsync_RetryAfterHeader_HasCorrectFormat), _testConfig.RetryAfterSeconds);
+
         // Arrange
         var nextMock = new Mock<RequestDelegate>();
         var middleware = new RateLimitingMiddleware(nextMock.Object, _loggerMock.Object, _testConfig);
@@ -487,15 +552,22 @@ public class RateLimitingMiddlewareTests
 
         // Assert - Retry-After should be a valid number
         context.Response.StatusCode.Should().Be((int)HttpStatusCode.TooManyRequests);
+
+        _logger.LogWarning("Retry-After path exercised for {Path}; checking header format", context.Request.Path);
+
         context.Response.Headers.Should().ContainKey("Retry-After");
         var retryAfter = context.Response.Headers["Retry-After"].ToString();
         retryAfter.Should().NotBeNullOrEmpty();
         int.Parse(retryAfter).Should().BeGreaterThanOrEqualTo(0);
+
+        _logger.LogInformation("Completed {TestName} with Retry-After {RetryAfter}", nameof(InvokeAsync_RetryAfterHeader_HasCorrectFormat), retryAfter);
     }
 
     [Fact]
     public async Task InvokeAsync_MultipleClients_WithSameIpButDifferentApiKeys_AreTrackedIndependently()
     {
+        _logger.LogInformation("Starting {TestName}", nameof(InvokeAsync_MultipleClients_WithSameIpButDifferentApiKeys_AreTrackedIndependently));
+
         // Arrange
         var nextMock = new Mock<RequestDelegate>();
         var middleware = new RateLimitingMiddleware(nextMock.Object, _loggerMock.Object, _testConfig);
@@ -522,6 +594,8 @@ public class RateLimitingMiddlewareTests
         // Assert
         nextMock.Verify(n => n.Invoke(client2Context), Times.Once);
         client2Context.Response.StatusCode.Should().Be(200);
+
+        _logger.LogInformation("Completed {TestName} with status {StatusCode}", nameof(InvokeAsync_MultipleClients_WithSameIpButDifferentApiKeys_AreTrackedIndependently), client2Context.Response.StatusCode);
     }
 }
 
