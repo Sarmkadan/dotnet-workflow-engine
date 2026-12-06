@@ -43,9 +43,10 @@ public class ServiceCollectionTests
         services.Should().Contain(s => s.ServiceType == typeof(WorkflowDefinitionService));
         services.Should().Contain(s => s.ServiceType == typeof(WorkflowExecutionService));
 
-        // Verify options are registered
-        services.Should().Contain(s => s.ServiceType == typeof(IOptions<DotnetWorkflowEngineOptions>));
-        services.Should().Contain(s => s.ServiceType == typeof(IOptionsMonitor<DotnetWorkflowEngineOptions>));
+        // Verify options are registered and resolvable (the options framework registers open generics)
+        var provider = services.BuildServiceProvider();
+        provider.GetRequiredService<IOptions<DotnetWorkflowEngineOptions>>().Should().NotBeNull();
+        provider.GetRequiredService<IOptionsMonitor<DotnetWorkflowEngineOptions>>().Should().NotBeNull();
     }
 
     [Fact]
@@ -97,9 +98,10 @@ public class ServiceCollectionTests
         services.Should().Contain(s => s.ServiceType == typeof(WorkflowDefinitionService));
         services.Should().Contain(s => s.ServiceType == typeof(WorkflowExecutionService));
 
-        // Verify options are registered
-        services.Should().Contain(s => s.ServiceType == typeof(IOptions<DotnetWorkflowEngineOptions>));
-        services.Should().Contain(s => s.ServiceType == typeof(IOptionsMonitor<DotnetWorkflowEngineOptions>));
+        // Verify options are registered and resolvable (the options framework registers open generics)
+        var provider = services.BuildServiceProvider();
+        provider.GetRequiredService<IOptions<DotnetWorkflowEngineOptions>>().Should().NotBeNull();
+        provider.GetRequiredService<IOptionsMonitor<DotnetWorkflowEngineOptions>>().Should().NotBeNull();
     }
 
     [Fact]
@@ -147,9 +149,9 @@ public class ServiceCollectionTests
 
         var provider = services.BuildServiceProvider();
 
-        // Assert
-        Action act = () => provider.GetRequiredService<IOptions<DotnetWorkflowEngineOptions>>();
-        act.Should().Throw<InvalidOperationException>()
+        // Assert: options are validated when their value is first read
+        Action act = () => _ = provider.GetRequiredService<IOptions<DotnetWorkflowEngineOptions>>().Value;
+        act.Should().Throw<OptionsValidationException>()
             .WithMessage("*RetryDelaySeconds must be positive when RetryCount is greater than 0*");
     }
 
@@ -187,17 +189,18 @@ public class ServiceCollectionTests
 
         var provider = services.BuildServiceProvider();
 
-        // Add an invalid workflow (missing required fields)
+        // Register a workflow that passes the identifier checks but has no activities,
+        // so it only fails the full validation performed at startup
         var workflowService = provider.GetRequiredService<WorkflowDefinitionService>();
-        var invalidWorkflow = new Workflow { Id = "", Name = "" }; // Invalid workflow
+        var invalidWorkflow = new Workflow { Id = "invalid-workflow", Name = "Invalid Workflow" };
         workflowService.AddWorkflow(invalidWorkflow);
 
         // Act
-        Func<Task> act = async () => await provider.GetRequiredService<DatabaseContext>().InitializeAsync();
+        Func<Task> act = () => provider.InitializeWorkflowEngineAsync();
 
         // Assert
         await act.Should().ThrowAsync<InvalidOperationException>()
-            .WithMessage("*Workflow validation failed*");
+            .WithMessage("*Workflow 'invalid-workflow' validation failed*");
     }
 
     [Fact]
@@ -217,10 +220,10 @@ public class ServiceCollectionTests
         var validWorkflow = new Workflow { Id = "valid-workflow", Name = "Valid Workflow" };
         workflowService.AddWorkflow(validWorkflow);
         workflowService.AddActivity("valid-workflow", new Activity { Id = "activity-1", Name = "Activity 1" });
-        validWorkflow.StartActivityId = "activity-1";
+        workflowService.SetStartActivity("valid-workflow", "activity-1");
 
         // Act
-        Func<Task> act = async () => await provider.GetRequiredService<DatabaseContext>().InitializeAsync();
+        Func<Task> act = () => provider.InitializeWorkflowEngineAsync();
 
         // Assert
         await act.Should().NotThrowAsync();

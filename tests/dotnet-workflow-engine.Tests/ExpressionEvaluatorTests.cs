@@ -670,8 +670,11 @@ public class ExpressionEvaluatorTests
         ExpressionEvaluator.Evaluate("coalesce(${nullValue}, ${b})", context).Should().BeTrue();
         ExpressionEvaluator.Evaluate("coalesce(${nullValue}, ${nullValue})", context).Should().BeFalse();
 
-        // Verify the result is stored
+        // Verify the stored result is the first non-null value of each call
+        ExpressionEvaluator.Evaluate("coalesce(${a}, ${b})", context);
         context.GetVariable("_coalesce_result").Should().Be("value1");
+
+        ExpressionEvaluator.Evaluate("coalesce(${nullValue}, ${b})", context);
         context.GetVariable("_coalesce_result").Should().Be("value2");
     }
 
@@ -712,8 +715,11 @@ public class ExpressionEvaluatorTests
         ExpressionEvaluator.Evaluate("contains(${text}, \"foo\")", context).Should().BeFalse();
         ExpressionEvaluator.Evaluate("contains(${empty}, \"test\")", context).Should().BeFalse();
 
-        // Verify the result is stored
+        // Verify the stored result reflects the most recent evaluation
+        ExpressionEvaluator.Evaluate("contains(${text}, \"hello\")", context);
         context.GetVariable("_contains_result").Should().Be(true);
+
+        ExpressionEvaluator.Evaluate("contains(${text}, \"foo\")", context);
         context.GetVariable("_contains_result").Should().Be(false);
     }
 
@@ -932,6 +938,8 @@ public void Evaluate_InvalidNumericStrings_InComparisons_ReturnsFalse()
     // Invalid numeric strings should fail comparison
     ExpressionEvaluator.Evaluate("${notNumber} > \"100\"", context).Should().BeFalse();
     ExpressionEvaluator.Evaluate("${partialNumber} < \"200\"", context).Should().BeFalse();
-    ExpressionEvaluator.Evaluate("${notNumber} == \"abc123\"", context).Should().BeFalse();
+    // Equality compares the literal text, so an identical non-numeric string is equal
+    ExpressionEvaluator.Evaluate("${notNumber} == \"abc123\"", context).Should().BeTrue();
+    ExpressionEvaluator.Evaluate("${notNumber} == \"123\"", context).Should().BeFalse();
 }
 }

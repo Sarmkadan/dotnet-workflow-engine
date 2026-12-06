@@ -27,16 +27,19 @@ public class WorkflowDefinitionService
     /// <param name="name">The display name of the workflow.</param>
     /// <param name="description">An optional description of the workflow.</param>
     /// <returns>The newly created workflow definition.</returns>
-    /// <exception cref="ArgumentNullException">Thrown when <paramref name="id"/> or <paramref name="name"/> is <see langword="null"/>.</exception>
-    /// <exception cref="ArgumentException">Thrown when <paramref name="id"/> or <paramref name="name"/> is empty.</exception>
+    /// <exception cref="ValidationException">Thrown when <paramref name="id"/> or <paramref name="name"/> is null, empty, or whitespace.</exception>
     /// <exception cref="WorkflowException">Thrown when a workflow with the specified identifier already exists.</exception>
-    /// <exception cref="ValidationException">Thrown when workflow ID is invalid.</exception>
+    /// <remarks>
+    /// A new workflow is a draft, so it may be created without activities. Full validation happens
+    /// when the workflow is published, validated, or updated.
+    /// </remarks>
     public Workflow CreateWorkflow(string id, string name, string? description = null)
     {
-        ArgumentNullException.ThrowIfNull(id);
-        ArgumentNullException.ThrowIfNull(name);
-        ArgumentException.ThrowIfNullOrEmpty(id);
-        ArgumentException.ThrowIfNullOrEmpty(name);
+        if (string.IsNullOrWhiteSpace(id))
+            throw new ValidationException("Workflow ID cannot be empty", "INVALID_ID");
+
+        if (string.IsNullOrWhiteSpace(name))
+            throw new ValidationException("Workflow name cannot be empty", "INVALID_NAME");
 
         if (_workflows.ContainsKey(id))
             throw new WorkflowException($"Workflow with ID '{id}' already exists", "WORKFLOW_EXISTS");
@@ -49,17 +52,6 @@ public class WorkflowDefinitionService
             Version = 1
         };
 
-        // Validate the workflow before adding it
-        var validationResult = WorkflowValidator.ValidateWorkflow(workflow);
-        if (!validationResult.IsValid)
-        {
-            throw new ValidationException(
-                "Workflow validation failed",
-                validationResult.Errors,
-                "Workflow"
-            );
-        }
-
         _workflows[id] = workflow;
         _workflowVersions[id] = new List<Workflow> { workflow };
         return workflow;
@@ -71,7 +63,11 @@ public class WorkflowDefinitionService
     /// </summary>
     /// <param name="workflow">The workflow definition to register.</param>
     /// <exception cref="ArgumentNullException">Thrown when <paramref name="workflow"/> is <see langword="null"/>.</exception>
-    /// <exception cref="ValidationException">Thrown when the workflow identifier, name, or definition is invalid.</exception>
+    /// <exception cref="ValidationException">Thrown when the workflow identifier or name is null, empty, or whitespace.</exception>
+    /// <remarks>
+    /// Only the identifier and name are checked here, so draft workflows can be registered before they have activities.
+    /// Full validation happens when the workflow is published, validated, or updated.
+    /// </remarks>
     public void AddWorkflow(Workflow workflow)
     {
         ArgumentNullException.ThrowIfNull(workflow);
@@ -81,17 +77,6 @@ public class WorkflowDefinitionService
 
         if (string.IsNullOrWhiteSpace(workflow.Name))
             throw new ValidationException("Workflow name cannot be empty", "INVALID_NAME");
-
-        // Validate the workflow before adding it
-        var validationResult = WorkflowValidator.ValidateWorkflow(workflow);
-        if (!validationResult.IsValid)
-        {
-            throw new ValidationException(
-                "Workflow validation failed",
-                validationResult.Errors,
-                "Workflow"
-            );
-        }
 
         _workflows[workflow.Id] = workflow;
 
@@ -215,6 +200,7 @@ public class WorkflowDefinitionService
 
         // Apply the update
         updateAction(newWorkflow);
+        newWorkflow.ModifiedAt = DateTime.UtcNow;
 
         // Validate the updated workflow
         var validationResult = WorkflowValidator.ValidateWorkflow(newWorkflow);
@@ -587,10 +573,9 @@ public class WorkflowDefinitionService
     /// <param name="jsonDefinition">The JSON workflow definition to validate.</param>
     /// <param name="errors">When this method returns, contains any JSON or workflow validation errors.</param>
     /// <returns><see langword="true"/> when the JSON contains a valid workflow definition; otherwise, <see langword="false"/>.</returns>
-    /// <exception cref="ArgumentNullException">Thrown when <paramref name="jsonDefinition"/> is <see langword="null"/>.</exception>
+    /// <remarks>A null or blank <paramref name="jsonDefinition"/> is reported through <paramref name="errors"/>, not thrown.</remarks>
     public bool ValidateWorkflowJson(string jsonDefinition, out List<string> errors)
     {
-        ArgumentNullException.ThrowIfNull(jsonDefinition);
         errors = new List<string>();
 
         if (string.IsNullOrWhiteSpace(jsonDefinition))

@@ -20,6 +20,23 @@ namespace DotNetWorkflowEngine.Configuration;
 public static class ServiceCollection
 {
     /// <summary>
+    /// Registers <see cref="DotnetWorkflowEngineOptions"/> with the given configuration, data annotation
+    /// validation, and the engine's custom retry rules. Validation runs when the options are started.
+    /// </summary>
+    /// <param name="services">The service collection to register the options with.</param>
+    /// <param name="configure">Applies the caller's configuration to the options.</param>
+    private static void AddEngineOptions(IServiceCollection services, Action<DotnetWorkflowEngineOptions> configure)
+    {
+        services.AddOptions<DotnetWorkflowEngineOptions>()
+            .Configure(configure)
+            .ValidateDataAnnotations()
+            // Custom validation: retry delay must be positive when retry count > 0
+            .Validate(options => !(options.RetryCount > 0 && options.RetryDelaySeconds <= 0),
+                "RetryDelaySeconds must be positive when RetryCount is greater than 0")
+            .ValidateOnStart();
+    }
+
+    /// <summary>
     /// Adds the workflow engine services to the DI container using IOptions pattern.
     /// </summary>
     /// <param name="services">The service collection</param>
@@ -49,16 +66,7 @@ public static class ServiceCollection
         // Configure options with validation
         if (connectionString != null)
         {
-            services.AddOptions<DotnetWorkflowEngineOptions>()
-                .Configure(options =>
-                {
-                    options.ConnectionString = connectionString;
-                })
-                .ValidateDataAnnotations()
-                // Custom validation: retry delay must be positive when retry count > 0
-                .Validate(options => !(options.RetryCount > 0 && options.RetryDelaySeconds <= 0),
-                    "RetryDelaySeconds must be positive when RetryCount is greater than 0")
-                .ValidateOnStart();
+            AddEngineOptions(services, options => options.ConnectionString = connectionString);
         }
 
         // Register options validator
@@ -76,6 +84,9 @@ public static class ServiceCollection
     {
         ArgumentNullException.ThrowIfNull(services);
         ArgumentNullException.ThrowIfNull(configureOptions);
+        // Apply the caller's configuration and validate it; the database context below reads it
+        AddEngineOptions(services, configureOptions);
+
         // Register database context with connection string from options
         services.AddSingleton(sp =>
         {

@@ -40,20 +40,8 @@ public class RateLimitingMiddleware
     private const string RateLimitResetHeaderName = "X-RateLimit-Reset";
     private static readonly string[] ExemptPaths = { "/health", "/status", "/ping" };
 
-    // Trusted proxy IP ranges (private and link-local networks)
-    private static readonly IPAddress PrivateNetwork10Start = IPAddress.Parse("10.0.0.0");
-    private static readonly IPAddress PrivateNetwork10End = IPAddress.Parse("10.255.255.255");
-    private static readonly IPAddress PrivateNetwork172Start = IPAddress.Parse("172.16.0.0");
-    private static readonly IPAddress PrivateNetwork172End = IPAddress.Parse("172.31.255.255");
-    private static readonly IPAddress PrivateNetwork192Start = IPAddress.Parse("192.168.0.0");
-    private static readonly IPAddress PrivateNetwork192End = IPAddress.Parse("192.168.255.255");
-    private static readonly IPAddress LoopbackStart = IPAddress.Parse("127.0.0.0");
-    private static readonly IPAddress LoopbackEnd = IPAddress.Parse("127.255.255.255");
-    private static readonly IPAddress LinkLocalStart = IPAddress.Parse("169.254.0.0");
-    private static readonly IPAddress LinkLocalEnd = IPAddress.Parse("169.254.255.255");
+    // Trusted proxy addresses (IPv6 loopback); ranges are checked numerically below
     private static readonly IPAddress Ipv6Loopback = IPAddress.Parse("::1");
-    private static readonly IPAddress Ipv6LinkLocalStart = IPAddress.Parse("fe80::");
-    private static readonly IPAddress Ipv6LinkLocalEnd = IPAddress.Parse("febf::");
 
     // Integer range bounds for trusted proxy checks
     private const ulong Ipv6LinkLocalRangeStart = 0xfe80000000000000;
@@ -64,6 +52,10 @@ public class RateLimitingMiddleware
     private const uint PrivateNetwork172RangeEnd = 0xAC1FFFFF;
     private const uint PrivateNetwork192RangeStart = 0xC0A80000;
     private const uint PrivateNetwork192RangeEnd = 0xC0A8FFFF;
+    private const uint LoopbackRangeStart = 0x7F000000;
+    private const uint LoopbackRangeEnd = 0x7FFFFFFF;
+    private const uint LinkLocalRangeStart = 0xA9FE0000;
+    private const uint LinkLocalRangeEnd = 0xA9FEFFFF;
 
     private readonly RequestDelegate _next;
     private readonly ILogger<RateLimitingMiddleware> _logger;
@@ -85,54 +77,9 @@ public class RateLimitingMiddleware
         _next = next;
         _logger = logger;
         _config = config ?? new RateLimitConfig();
-        _trustedProxies = new HashSet<IPAddress>();
-
-        // Initialize with common private network ranges for trusted proxies
-        // These are safe defaults that can be overridden via configuration if needed
-        AddTrustedProxyRange(PrivateNetwork10Start, PrivateNetwork10End); // 10.0.0.0/8
-        AddTrustedProxyRange(PrivateNetwork172Start, PrivateNetwork172End); // 172.16.0.0/12
-        AddTrustedProxyRange(PrivateNetwork192Start, PrivateNetwork192End); // 192.168.0.0/16
-        AddTrustedProxyRange(LoopbackStart, LoopbackEnd); // localhost
-        AddTrustedProxyRange(LinkLocalStart, LinkLocalEnd); // link-local
-        AddTrustedProxyRange(Ipv6Loopback, Ipv6Loopback); // IPv6 localhost
-        AddTrustedProxyRange(Ipv6LinkLocalStart, Ipv6LinkLocalEnd); // IPv6 link-local
-    }
-
-    /// <summary>
-    /// Adds an IP address range to the trusted proxy list.
-    /// </summary>
-    private void AddTrustedProxyRange(IPAddress start, IPAddress end)
-    {
-        var startBytes = start.GetAddressBytes();
-        var endBytes = end.GetAddressBytes();
-
-        if (start.AddressFamily != end.AddressFamily)
-            return;
-
-        if (start.AddressFamily == System.Net.Sockets.AddressFamily.InterNetworkV6)
-        {
-            var startLong = BitConverter.ToUInt64(startBytes, 0);
-            var endLong = BitConverter.ToUInt64(endBytes, 0);
-            for (ulong i = startLong; i <= endLong; i++)
-            {
-                var bytes = BitConverter.GetBytes(i);
-                if (BitConverter.IsLittleEndian)
-                    Array.Reverse(bytes, 0, 8);
-                _trustedProxies.Add(new IPAddress(bytes));
-            }
-        }
-        else
-        {
-            var startLong = BitConverter.ToUInt32(startBytes, 0);
-            var endLong = BitConverter.ToUInt32(endBytes, 0);
-            for (uint i = startLong; i <= endLong; i++)
-            {
-                var bytes = BitConverter.GetBytes(i);
-                if (BitConverter.IsLittleEndian)
-                    Array.Reverse(bytes);
-                _trustedProxies.Add(new IPAddress(bytes));
-            }
-        }
+        // Single trusted addresses. Private, loopback, and link-local ranges are matched
+        // by range comparison in IsTrustedProxy instead of being expanded address by address.
+        _trustedProxies = new HashSet<IPAddress> { Ipv6Loopback };
     }
 
     /// <summary>
@@ -158,7 +105,9 @@ public class RateLimitingMiddleware
             return _trustedProxies.Contains(ipAddress) ||
                    (ip >= PrivateNetwork10RangeStart && ip <= PrivateNetwork10RangeEnd) || // 10.0.0.0/8
                    (ip >= PrivateNetwork172RangeStart && ip <= PrivateNetwork172RangeEnd) || // 172.16.0.0/12
-                   (ip >= PrivateNetwork192RangeStart && ip <= PrivateNetwork192RangeEnd);   // 192.168.0.0/16
+                   (ip >= PrivateNetwork192RangeStart && ip <= PrivateNetwork192RangeEnd) || // 192.168.0.0/16
+                   (ip >= LoopbackRangeStart && ip <= LoopbackRangeEnd) ||                 // 127.0.0.0/8
+                   (ip >= LinkLocalRangeStart && ip <= LinkLocalRangeEnd);                 // 169.254.0.0/16
         }
     }
 
@@ -252,14 +201,11 @@ public class RateLimitingMiddleware
             return;
         }
 
-        // Add rate limit headers to response
-        context.Response.OnStarting(() =>
-        {
-            context.Response.Headers.Add(RateLimitLimitHeaderName, _config.MaxRequests.ToString());
-            context.Response.Headers.Add(RateLimitRemainingHeaderName, bucket.TokensRemaining.ToString());
-            context.Response.Headers.Add(RateLimitResetHeaderName, ((DateTimeOffset)bucket.ResetTime).ToUnixTimeSeconds().ToString());
-            return Task.CompletedTask;
-        });
+        // Add rate limit headers now, so they are present on the response whether or not the
+        // downstream pipeline has started writing it. Assignment (not Add) avoids duplicate-key errors.
+        context.Response.Headers[RateLimitLimitHeaderName] = _config.MaxRequests.ToString();
+        context.Response.Headers[RateLimitRemainingHeaderName] = bucket.TokensRemaining.ToString();
+        context.Response.Headers[RateLimitResetHeaderName] = ((DateTimeOffset)bucket.ResetTime).ToUnixTimeSeconds().ToString();
 
         await _next(context);
     }

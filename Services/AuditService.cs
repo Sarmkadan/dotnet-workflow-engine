@@ -631,13 +631,4 @@ public class AuditService : IAuditTrailQuery
             _shutdownCts.Dispose();
         }
     }
-
-    /// <summary>
-    /// Destructor to ensure resources are cleaned up if DisposeAsync is not called.
-    /// </summary>
-    ~AuditService()
-    {
-        _shutdownCts.Cancel();
-        _shutdownCts.Dispose();
-    }
 }
