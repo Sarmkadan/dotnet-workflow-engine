@@ -130,6 +130,22 @@ public class WebhookDelivery
 /// </summary>
 public class WebhookHandler : IWebhookHandler
 {
+    private const string ErrorCodeWebhookUrlRequired = "WEBHOOK_URL_REQUIRED";
+    private const string ErrorCodeWebhookEventsRequired = "WEBHOOK_EVENTS_REQUIRED";
+    private const string ErrorCodeEventTypeRequired = "EVENT_TYPE_REQUIRED";
+    private const string ErrorCodeWebhookDeliveryFailed = "WEBHOOK_DELIVERY_FAILED";
+
+    private const int MaxDeliveryAttempts = 3;
+    private const int BaseRetryDelayMs = 1000;
+
+    private const string JsonContentType = "application/json";
+    private const string SignatureHeaderName = "X-Webhook-Signature";
+    private const string SignaturePrefix = "sha256=";
+
+    private const int RequestTimeoutStatusCode = 408;
+    private const int TooManyRequestsStatusCode = 429;
+    private const int ServerErrorStatusCodeThreshold = 500;
+
     private readonly HttpClient _httpClient;
     private readonly ILogger<WebhookHandler> _logger;
     private readonly List<WebhookRegistration> _registrations = new();
@@ -158,10 +174,10 @@ public class WebhookHandler : IWebhookHandler
         ArgumentNullException.ThrowIfNull(registration);
 
         if (string.IsNullOrEmpty(registration.Url))
-            throw new ConfigurationException("Webhook URL is required", "WEBHOOK_URL_REQUIRED");
+            throw new ConfigurationException("Webhook URL is required", ErrorCodeWebhookUrlRequired);
 
         if (registration.Events == null || registration.Events.Count == 0)
-            throw new ConfigurationException("Webhook must subscribe to at least one event", "WEBHOOK_EVENTS_REQUIRED");
+            throw new ConfigurationException("Webhook must subscribe to at least one event", ErrorCodeWebhookEventsRequired);
 
         registration.Id = registration.Id ?? Guid.NewGuid().ToString();
         registration.CreatedAt = DateTime.UtcNow;
@@ -207,7 +223,7 @@ public class WebhookHandler : IWebhookHandler
         ArgumentNullException.ThrowIfNull(workflowEvent);
 
         if (string.IsNullOrEmpty(workflowEvent.EventType))
-            throw new ConfigurationException("Event type is required", "EVENT_TYPE_REQUIRED");
+            throw new ConfigurationException("Event type is required", ErrorCodeEventTypeRequired);
 
         var matchingWebhooks = _registrations
             .Where(w => w.Active && w.Events.Contains(workflowEvent.EventType))
@@ -261,15 +277,12 @@ public class WebhookHandler : IWebhookHandler
         if (workflowEvent == null)
             throw new ArgumentNullException(nameof(workflowEvent));
 
-        const int maxAttempts = 3;
-        int baseDelayMs = 1000;
-
-        for (int attempt = 1; attempt <= maxAttempts; attempt++)
+        for (int attempt = 1; attempt <= MaxDeliveryAttempts; attempt++)
         {
             try
             {
                 var payload = SerializationHelper.ToJson(workflowEvent);
-                var content = new StringContent(payload, System.Text.Encoding.UTF8, "application/json");
+                var content = new StringContent(payload, System.Text.Encoding.UTF8, JsonContentType);
 
                 // Add custom headers if provided
                 if (webhook.CustomHeaders != null)
@@ -282,7 +295,7 @@ public class WebhookHandler : IWebhookHandler
                 if (!string.IsNullOrEmpty(webhook.Secret))
                 {
                     var signature = GenerateSignature(payload, webhook.Secret);
-                    content.Headers.Add("X-Webhook-Signature", signature);
+                    content.Headers.Add(SignatureHeaderName, signature);
                 }
 
                 var response = await _httpClient.PostAsync(webhook.Url, content);
@@ -310,9 +323,9 @@ public class WebhookHandler : IWebhookHandler
                 }
 
                 // Transient error - retry if attempts remain
-                if (attempt < maxAttempts && IsTransientError((int)response.StatusCode))
+                if (attempt < MaxDeliveryAttempts && IsTransientError((int)response.StatusCode))
                 {
-                    var delay = baseDelayMs * (int)Math.Pow(2, attempt - 1);
+                    var delay = BaseRetryDelayMs * (int)Math.Pow(2, attempt - 1);
                     _logger.LogWarning(
                         "Webhook {WebhookId} failed with {StatusCode}. Retrying in {DelayMs}ms",
                         webhook.Id,
@@ -350,9 +363,9 @@ public class WebhookHandler : IWebhookHandler
 
                 _deliveryHistory.Add(delivery);
 
-                if (attempt < maxAttempts)
+                if (attempt < MaxDeliveryAttempts)
                 {
-                    var delay = baseDelayMs * (int)Math.Pow(2, attempt - 1);
+                    var delay = BaseRetryDelayMs * (int)Math.Pow(2, attempt - 1);
                     await Task.Delay(delay);
                 }
             }
@@ -373,9 +386,9 @@ public class WebhookHandler : IWebhookHandler
 
                 _deliveryHistory.Add(delivery);
 
-                if (attempt < maxAttempts)
+                if (attempt < MaxDeliveryAttempts)
                 {
-                    var delay = baseDelayMs * (int)Math.Pow(2, attempt - 1);
+                    var delay = BaseRetryDelayMs * (int)Math.Pow(2, attempt - 1);
                     await Task.Delay(delay);
                 }
             }
@@ -396,17 +409,17 @@ public class WebhookHandler : IWebhookHandler
 
                 _deliveryHistory.Add(delivery);
 
-                if (attempt < maxAttempts)
+                if (attempt < MaxDeliveryAttempts)
                 {
-                    var delay = baseDelayMs * (int)Math.Pow(2, attempt - 1);
+                    var delay = BaseRetryDelayMs * (int)Math.Pow(2, attempt - 1);
                     await Task.Delay(delay);
                 }
             }
         }
 
         throw new WorkflowException(
-            $"Webhook delivery failed after {maxAttempts} attempts for event {workflowEvent.EventType}",
-            "WEBHOOK_DELIVERY_FAILED",
+            $"Webhook delivery failed after {MaxDeliveryAttempts} attempts for event {workflowEvent.EventType}",
+            ErrorCodeWebhookDeliveryFailed,
             null,
             null);
     }
@@ -425,7 +438,7 @@ public class WebhookHandler : IWebhookHandler
         using (var hmac = new System.Security.Cryptography.HMACSHA256(System.Text.Encoding.UTF8.GetBytes(secret)))
         {
             var hash = hmac.ComputeHash(System.Text.Encoding.UTF8.GetBytes(payload));
-            return "sha256=" + Convert.ToHexString(hash).ToLowerInvariant();
+            return SignaturePrefix + Convert.ToHexString(hash).ToLowerInvariant();
         }
     }
 
@@ -434,8 +447,8 @@ public class WebhookHandler : IWebhookHandler
     /// </summary>
     private bool IsTransientError(int statusCode)
     {
-        return statusCode == 408 // Request timeout
-            || statusCode == 429 // Too many requests
-            || statusCode >= 500; // Server errors
+        return statusCode == RequestTimeoutStatusCode
+            || statusCode == TooManyRequestsStatusCode
+            || statusCode >= ServerErrorStatusCodeThreshold;
     }
 }
