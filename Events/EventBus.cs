@@ -288,14 +288,18 @@ public class EventBus : IEventBus
     public void Subscribe<T>(Func<T, Task> handler) where T : IWorkflowEvent
     {
         if (handler == null)
+        {
             throw new ArgumentNullException(nameof(handler));
+        }
 
         lock (_lock)
         {
-            var eventType = typeof(T);
+            Type eventType = typeof(T);
 
             if (!_subscribers.ContainsKey(eventType))
+            {
                 _subscribers[eventType] = new List<Delegate>();
+            }
 
             _subscribers[eventType].Add(handler);
 
@@ -312,18 +316,22 @@ public class EventBus : IEventBus
     public void Unsubscribe<T>(Func<T, Task> handler) where T : IWorkflowEvent
     {
         if (handler == null)
+        {
             throw new ArgumentNullException(nameof(handler));
+        }
 
         lock (_lock)
         {
-            var eventType = typeof(T);
+            Type eventType = typeof(T);
 
-            if (_subscribers.TryGetValue(eventType, out var handlers))
+            if (_subscribers.TryGetValue(eventType, out List<Delegate>? handlers))
             {
                 handlers.Remove(handler);
 
                 if (handlers.Count == 0)
+                {
                     _subscribers.Remove(eventType);
+                }
 
                 _logger.LogDebug(
                     "Subscriber unregistered for event type {EventType}. Remaining subscribers: {Count}",
@@ -341,15 +349,19 @@ public class EventBus : IEventBus
     public async Task PublishAsync<T>(T @event) where T : IWorkflowEvent
     {
         if (@event == null)
+        {
             throw new ArgumentNullException(nameof(@event));
+        }
 
-        var eventType = typeof(T);
+        Type eventType = typeof(T);
         List<Delegate>? handlers = null;
 
         lock (_lock)
         {
-            if (_subscribers.TryGetValue(eventType, out var h))
+            if (_subscribers.TryGetValue(eventType, out List<Delegate>? h))
+            {
                 handlers = new List<Delegate>(h);
+            }
         }
 
         if (handlers == null || handlers.Count == 0)
@@ -363,7 +375,7 @@ public class EventBus : IEventBus
             @event.EventType,
             handlers.Count);
 
-        var tasks = handlers
+        List<Task> tasks = handlers
             .Cast<Func<T, Task>>()
             .Select(handler => InvokeHandlerSafelyAsync(handler, @event))
             .ToList();
