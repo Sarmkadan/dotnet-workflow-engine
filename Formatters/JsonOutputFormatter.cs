@@ -32,6 +32,8 @@ public class JsonOutputFormatter : IOutputFormatter
 
     public JsonOutputFormatter(ILogger<JsonOutputFormatter> logger, bool prettyPrint = true)
     {
+        ArgumentNullException.ThrowIfNull(logger);
+
         _logger = logger;
         _prettyPrint = prettyPrint;
     }
@@ -41,6 +43,8 @@ public class JsonOutputFormatter : IOutputFormatter
     /// </summary>
     public Task<string> FormatAsync<T>(T obj) where T : class
     {
+        ArgumentNullException.ThrowIfNull(obj);
+
         try
         {
             _logger.LogDebug("Formatting single object of type {Type} to JSON", typeof(T).Name);
@@ -64,6 +68,8 @@ public class JsonOutputFormatter : IOutputFormatter
     /// </summary>
     public Task<string> FormatAsync<T>(IEnumerable<T> items) where T : class
     {
+        ArgumentNullException.ThrowIfNull(items);
+
         try
         {
             _logger.LogDebug("Formatting collection of {Type} to JSON array", typeof(T).Name);
@@ -87,6 +93,8 @@ public class JsonOutputFormatter : IOutputFormatter
     /// </summary>
     public Task<string> FormatAsync(Dictionary<string, object> data)
     {
+        ArgumentNullException.ThrowIfNull(data);
+
         try
         {
             _logger.LogDebug("Formatting dictionary to JSON");
