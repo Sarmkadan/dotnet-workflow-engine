@@ -40,6 +40,9 @@ public class CsvOutputFormatter : IOutputFormatter
     /// <param name="delimiter">The field delimiter to use (defaults to a comma).</param>
     public CsvOutputFormatter(ILogger<CsvOutputFormatter> logger, string delimiter = ",")
     {
+        ArgumentNullException.ThrowIfNull(logger);
+        ArgumentNullException.ThrowIfNull(delimiter);
+
         _logger = logger;
         _delimiter = delimiter;
     }
@@ -49,6 +52,8 @@ public class CsvOutputFormatter : IOutputFormatter
     /// </summary>
     public async Task<string> FormatAsync<T>(T obj) where T : class
     {
+        ArgumentNullException.ThrowIfNull(obj);
+
         try
         {
             _logger.LogDebug("Formatting single object to CSV");
@@ -67,6 +72,8 @@ public class CsvOutputFormatter : IOutputFormatter
     /// </summary>
     public Task<string> FormatAsync<T>(IEnumerable<T> items) where T : class
     {
+        ArgumentNullException.ThrowIfNull(items);
+
         try
         {
             _logger.LogDebug("Formatting collection to CSV");
@@ -116,6 +123,8 @@ public class CsvOutputFormatter : IOutputFormatter
     /// </summary>
     public Task<string> FormatAsync(Dictionary<string, object> data)
     {
+        ArgumentNullException.ThrowIfNull(data);
+
         try
         {
             _logger.LogDebug("Formatting dictionary to CSV");
