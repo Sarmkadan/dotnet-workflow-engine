@@ -29,18 +29,20 @@ public class CommandParser
     {
         ArgumentNullException.ThrowIfNull(args);
         if (args.Length == 0)
+        {
             throw new ArgumentException("No command provided");
+        }
 
         var context = new CommandContext { CommandName = args[0] };
 
         for (int i = 1; i < args.Length; i++)
         {
-            var arg = args[i];
+            string arg = args[i];
 
             // Handle options starting with --
             if (arg.StartsWith("--"))
             {
-                var optionName = arg[2..].ToLowerInvariant();
+                string optionName = arg[2..].ToLowerInvariant();
 
                 // Check for special flags that don't require values
                 if (optionName == "verbose")
