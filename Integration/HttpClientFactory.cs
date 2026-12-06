@@ -12,6 +12,42 @@ using DotNetWorkflowEngine.Exceptions;
 namespace DotNetWorkflowEngine.Integration;
 
 /// <summary>
+/// Named constants used by the HTTP client factory and retry helpers.
+/// </summary>
+internal static class HttpClientConstants
+{
+    /// <summary>Name of the client returned when no name is specified.</summary>
+    public const string DefaultClientName = "default";
+
+    /// <summary>Default request timeout in seconds.</summary>
+    public const int DefaultTimeoutSeconds = 30;
+
+    /// <summary>Default maximum number of attempts for retried requests.</summary>
+    public const int DefaultMaxRetries = 3;
+
+    /// <summary>Default delay in milliseconds before the first retry.</summary>
+    public const int DefaultRetryDelayMs = 1000;
+
+    /// <summary>Base of the exponential backoff: delay doubles on each attempt.</summary>
+    public const int BackoffBase = 2;
+
+    /// <summary>Lowest HTTP status code treated as a client error (inclusive).</summary>
+    public const int ClientErrorRangeStart = 400;
+
+    /// <summary>Lowest HTTP status code above the client error range (exclusive upper bound).</summary>
+    public const int ClientErrorRangeEnd = 500;
+
+    /// <summary>Error code for an invalid base URL in client configuration.</summary>
+    public const string ErrorCodeInvalidBaseUrl = "INVALID_BASE_URL";
+
+    /// <summary>Error code for a null client configuration.</summary>
+    public const string ErrorCodeConfigNull = "HTTP_CLIENT_CONFIG_NULL";
+
+    /// <summary>Error code for an HTTP request that failed with an unrecoverable exception.</summary>
+    public const string ErrorCodeRequestFailed = "HTTP_REQUEST_FAILED";
+}
+
+/// <summary>
 /// Factory for creating and managing HTTP clients with standardized configuration.
 /// Provides connection pooling, timeout management, and retry policies for
 /// external API communication. Each named client has its own configuration.
@@ -21,7 +57,7 @@ public interface IHttpClientFactory
     /// <summary>
     /// Gets or creates a named HTTP client with configured defaults.
     /// </summary>
-    HttpClient GetClient(string name = "default");
+    HttpClient GetClient(string name = HttpClientConstants.DefaultClientName);
 
     /// <summary>
     /// Registers a custom HTTP client configuration.
@@ -43,7 +79,7 @@ public class HttpClientConfig
     /// <summary>
     /// Request timeout in seconds. Default is 30 seconds.
     /// </summary>
-    public int TimeoutSeconds { get; set; } = 30;
+    public int TimeoutSeconds { get; set; } = HttpClientConstants.DefaultTimeoutSeconds;
 
     /// <summary>
     /// Default headers to include with every request.
@@ -53,12 +89,12 @@ public class HttpClientConfig
     /// <summary>
     /// Maximum number of retry attempts for failed requests.
     /// </summary>
-    public int MaxRetries { get; set; } = 3;
+    public int MaxRetries { get; set; } = HttpClientConstants.DefaultMaxRetries;
 
     /// <summary>
     /// Delay in milliseconds before the first retry. Subsequent retries use exponential backoff.
     /// </summary>
-    public int RetryDelayMs { get; set; } = 1000;
+    public int RetryDelayMs { get; set; } = HttpClientConstants.DefaultRetryDelayMs;
 }
 
 /// <summary>
@@ -88,7 +124,7 @@ public class StandardHttpClientFactory : IHttpClientFactory
     /// Applies base URL and default headers if configured.
     /// </summary>
     /// <exception cref="ConfigurationException">Thrown when client configuration is invalid.</exception>
-    public HttpClient GetClient(string name = "default")
+    public HttpClient GetClient(string name = HttpClientConstants.DefaultClientName)
     {
         ArgumentNullException.ThrowIfNull(name);
         if (string.IsNullOrEmpty(name))
@@ -109,7 +145,7 @@ public class StandardHttpClientFactory : IHttpClientFactory
                 {
                     throw new ConfigurationException(
                         $"Invalid base URL format for HTTP client '{name}': {config.BaseUrl}",
-                        "INVALID_BASE_URL",
+                        HttpClientConstants.ErrorCodeInvalidBaseUrl,
                         "BaseUrl",
                         config.BaseUrl,
                         ex);
@@ -144,7 +180,7 @@ public class StandardHttpClientFactory : IHttpClientFactory
             throw new ArgumentException("Client name cannot be null or empty");
 
         if (config == null)
-            throw new ConfigurationException("HTTP client configuration cannot be null", "HTTP_CLIENT_CONFIG_NULL");
+            throw new ConfigurationException("HTTP client configuration cannot be null", HttpClientConstants.ErrorCodeConfigNull);
 
         if (string.IsNullOrEmpty(config.BaseUrl) && config.DefaultHeaders.Count == 0)
             _logger.LogWarning("HTTP client '{ClientName}' registered without base URL or headers", name);
@@ -166,8 +202,8 @@ public static class HttpClientExtensions
     public static async Task<HttpResponseMessage> GetWithRetryAsync(
         this HttpClient client,
         string requestUri,
-        int maxRetries = 3,
-        int delayMs = 1000,
+        int maxRetries = HttpClientConstants.DefaultMaxRetries,
+        int delayMs = HttpClientConstants.DefaultRetryDelayMs,
         ILogger? logger = null)
     {
         ArgumentNullException.ThrowIfNull(client);
@@ -188,8 +224,8 @@ public static class HttpClientExtensions
         this HttpClient client,
         string requestUri,
         HttpContent content,
-        int maxRetries = 3,
-        int delayMs = 1000,
+        int maxRetries = HttpClientConstants.DefaultMaxRetries,
+        int delayMs = HttpClientConstants.DefaultRetryDelayMs,
         ILogger? logger = null)
     {
         ArgumentNullException.ThrowIfNull(client);
@@ -233,7 +269,7 @@ public static class HttpClientExtensions
                 // Transient error - retry if attempts remaining
                 if (attempt < maxRetries)
                 {
-                    var delayForThisAttempt = delayMs * (int)Math.Pow(2, attempt - 1);
+                    var delayForThisAttempt = delayMs * (int)Math.Pow(HttpClientConstants.BackoffBase, attempt - 1);
                     logger?.LogWarning(
                         "HTTP request failed with {StatusCode}. Attempt {Attempt}/{MaxRetries}. Retrying in {DelayMs}ms",
                         response.StatusCode,
@@ -249,7 +285,7 @@ public static class HttpClientExtensions
             }
             catch (HttpRequestException ex) when (attempt < maxRetries)
             {
-                var delayForThisAttempt = delayMs * (int)Math.Pow(2, attempt - 1);
+                var delayForThisAttempt = delayMs * (int)Math.Pow(HttpClientConstants.BackoffBase, attempt - 1);
                 logger?.LogWarning(ex,
                     "HTTP request failed with exception. Attempt {Attempt}/{MaxRetries}. Retrying in {DelayMs}ms",
                     attempt,
@@ -260,7 +296,7 @@ public static class HttpClientExtensions
             }
             catch (TaskCanceledException ex) when (attempt < maxRetries)
             {
-                var delayForThisAttempt = delayMs * (int)Math.Pow(2, attempt - 1);
+                var delayForThisAttempt = delayMs * (int)Math.Pow(HttpClientConstants.BackoffBase, attempt - 1);
                 logger?.LogWarning(ex,
                     "HTTP request timed out. Attempt {Attempt}/{MaxRetries}. Retrying in {DelayMs}ms",
                     attempt,
@@ -274,7 +310,7 @@ public static class HttpClientExtensions
                 logger?.LogError(ex, "HTTP request failed with unrecoverable exception");
                 throw new WorkflowException(
                     $"HTTP request failed after {attempt} attempt(s): {ex.Message}",
-                    "HTTP_REQUEST_FAILED",
+                    HttpClientConstants.ErrorCodeRequestFailed,
                     null,
                     ex);
             }
@@ -288,7 +324,8 @@ public static class HttpClientExtensions
     private static bool ShouldNotRetry(System.Net.HttpStatusCode statusCode)
     {
         // Don't retry client errors (4xx) except 408 (timeout) and 429 (rate limit)
-        return (int)statusCode >= 400 && (int)statusCode < 500
+        return (int)statusCode >= HttpClientConstants.ClientErrorRangeStart
+            && (int)statusCode < HttpClientConstants.ClientErrorRangeEnd
             && statusCode != System.Net.HttpStatusCode.RequestTimeout
             && statusCode != System.Net.HttpStatusCode.TooManyRequests;
     }
