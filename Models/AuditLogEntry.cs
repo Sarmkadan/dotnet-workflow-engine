@@ -132,6 +132,15 @@ public class AuditLogEntry
     }
 
     /// <summary>
+    /// Returns a short summary of the entry in the form "timestamp | action | actor".
+    /// </summary>
+    /// <returns>A human-readable summary of when, what and by whom the event occurred.</returns>
+    public override string ToString()
+    {
+        return $"{GetFormattedTimestamp()} | {EventType} | {Actor ?? "unknown"}";
+    }
+
+    /// <summary>
     /// Validates the audit log entry for security and consistency.
     /// </summary>
     /// <exception cref="ArgumentException">Thrown when validation fails.</exception>
