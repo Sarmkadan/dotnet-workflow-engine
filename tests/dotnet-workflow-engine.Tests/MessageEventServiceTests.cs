@@ -23,7 +23,7 @@ public class MessageEventServiceTests
         auditRepoMock.Setup(r => r.AddAsync(It.IsAny<AuditLogEntry>())).Returns(Task.CompletedTask);
         var definitionService = new WorkflowDefinitionService();
         var activityService = new ActivityService(new RetryPolicyService());
-        var workflowExecutionMock = new Mock<WorkflowExecutionService>(definitionService, new AuditService(auditRepoMock.Object), activityService);
+        var workflowExecutionMock = new Mock<WorkflowExecutionService>(definitionService, new AuditService(auditRepoMock.Object), activityService, null);
         var auditMock = new Mock<AuditService>(auditRepoMock.Object);
         var subscriptionRegistry = new MessageSubscriptionRegistry();
 

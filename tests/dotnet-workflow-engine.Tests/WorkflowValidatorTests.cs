@@ -542,10 +542,10 @@ public class WorkflowValidatorTests
 
 /// <summary>
 /// Tests that duplicate activity IDs are not explicitly validated (current behavior allows them).
-/// This test documents the current behavior - duplicate IDs are not detected as an error.
+/// Verifies that duplicate activity IDs are reported as a validation error.
 /// </summary>
 [Fact]
-public void ValidateWorkflow_DuplicateActivityIds_NotDetectedAsError()
+public void ValidateWorkflow_DuplicateActivityIds_DetectedAsError()
 {
     var workflow = new Workflow
     {
@@ -569,8 +569,8 @@ public void ValidateWorkflow_DuplicateActivityIds_NotDetectedAsError()
 
     var result = WorkflowValidator.ValidateWorkflow(workflow);
 
-    // Current implementation does not detect duplicate IDs as an error
-    result.IsValid.Should().BeTrue();
-    result.Errors.Should().NotContain(e => e.Contains("duplicate") || e.Contains("Duplicate"));
+    // Duplicate activity IDs make transitions ambiguous, so they must be reported as an error
+    result.IsValid.Should().BeFalse();
+    result.Errors.Should().Contain(e => e.Contains("Duplicate activity ID 'activity-2'"));
 }
 }

@@ -400,8 +400,10 @@ public class SerializationHelperTests
 
         var minified = SerializationHelper.MinifyJson(prettyJson);
 
+        // Structural whitespace is removed, but whitespace inside string values is part of the data
         minified.Should().NotContain("\n");
-        minified.Should().NotContain(" ");
+        minified.Should().NotContain("  ");
+        minified.Should().Contain("\"name\":\"Test Activity\"");
     }
 
     /// <summary>

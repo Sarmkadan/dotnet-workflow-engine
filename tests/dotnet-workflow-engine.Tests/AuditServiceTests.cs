@@ -109,10 +109,16 @@ public class AuditServiceTests
 		// Arrange
 		var instanceId = "testInstance";
 		var createdBy = "testUser";
-		_mockAuditRepository.Setup(r => r.AddAsync(It.IsAny<AuditLogEntry>())).Returns(Task.CompletedTask);
+		// Audit entries are queued and persisted by a background writer, so wait for the repository call
+		var persisted = new TaskCompletionSource<AuditLogEntry>(TaskCreationOptions.RunContinuationsAsynchronously);
+		_mockAuditRepository
+			.Setup(r => r.AddAsync(It.IsAny<AuditLogEntry>()))
+			.Callback<AuditLogEntry>(e => persisted.TrySetResult(e))
+			.Returns(Task.CompletedTask);
 
 		// Act
 		await _auditService.LogInstanceCreated(instanceId, createdBy);
+		await persisted.Task.WaitAsync(TimeSpan.FromSeconds(5));
 
 		// Assert
 		_mockAuditRepository.Verify(

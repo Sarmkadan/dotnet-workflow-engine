@@ -213,7 +213,7 @@ public class WorkflowValidator
 
             reachable.Add(current);
 
-            var nextActivities = workflow.GetNextActivities(current);
+            var nextActivities = GetNextActivitiesSafe(workflow, current);
             foreach (var next in nextActivities)
             {
                 if (!reachable.Contains(next.Id))
@@ -247,7 +247,7 @@ public class WorkflowValidator
             if (current == toId)
                 return true;
 
-            var nextActivities = workflow.GetNextActivities(current);
+            var nextActivities = GetNextActivitiesSafe(workflow, current);
             foreach (var next in nextActivities)
             {
                 if (!visited.Contains(next.Id))
@@ -371,7 +371,7 @@ public class WorkflowValidator
         recursionStack.Add(currentId);
         path.Add(currentId);
 
-        var nextActivities = workflow.GetNextActivities(currentId);
+        var nextActivities = GetNextActivitiesSafe(workflow, currentId);
         foreach (var nextActivity in nextActivities)
         {
             if (HasCycleDFS(workflow, nextActivity.Id, visited, recursionStack, path))
@@ -381,6 +381,18 @@ public class WorkflowValidator
         recursionStack.Remove(currentId);
         path.Remove(currentId);
         return false;
+    }
+
+    /// <summary>
+    /// Gets the activities that follow <paramref name="activityId"/>, or an empty list when the ID is blank.
+    /// Blank IDs are already reported as errors by <see cref="ValidateActivity"/>, so graph traversal
+    /// must not throw on them.
+    /// </summary>
+    private static List<Activity> GetNextActivitiesSafe(Workflow workflow, string activityId)
+    {
+        return string.IsNullOrWhiteSpace(activityId)
+            ? new List<Activity>()
+            : workflow.GetNextActivities(activityId);
     }
 
     /// <summary>

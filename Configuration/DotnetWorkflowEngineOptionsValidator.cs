@@ -48,6 +48,15 @@ public class DotnetWorkflowEngineOptionsValidator : AbstractValidator<DotnetWork
         RuleFor(x => x.MetricsPort)
             .InclusiveBetween(1024, 65535).WithMessage("MetricsPort must be between 1024 and 65535");
 
+        // Retry validations. A zero retry count disables retries, so the delay is only checked when retries are enabled.
+        RuleFor(x => x.RetryCount)
+            .InclusiveBetween(0, 10).WithMessage("RetryCount must be between 0 and 10");
+
+        RuleFor(x => x.RetryDelaySeconds)
+            .GreaterThan(0).WithMessage("RetryDelaySeconds must be positive when RetryCount is greater than 0")
+            .LessThanOrEqualTo(3600).WithMessage("RetryDelaySeconds must be between 1 and 3600")
+            .When(x => x.RetryCount > 0);
+
         // Rate limit validations
         RuleFor(x => x.RateLimit)
             .SetValidator(new RateLimitConfigValidator());

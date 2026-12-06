@@ -201,10 +201,10 @@ public static class SerializationHelper
     /// </summary>
     public static string PrettyPrintJson(string json)
     {
-        ArgumentNullException.ThrowIfNull(json);
-        if (json.Length == 0)
+        // Null or empty input has nothing to format, so it is returned unchanged
+        if (string.IsNullOrEmpty(json))
         {
-            throw new ArgumentException("Value cannot be null or empty.");
+            return json;
         }
 
         try
@@ -226,10 +226,10 @@ public static class SerializationHelper
     /// </summary>
     public static string MinifyJson(string json)
     {
-        ArgumentNullException.ThrowIfNull(json);
-        if (json.Length == 0)
+        // Null or empty input has nothing to format, so it is returned unchanged
+        if (string.IsNullOrEmpty(json))
         {
-            throw new ArgumentException("Value cannot be null or empty.");
+            return json;
         }
 
         try

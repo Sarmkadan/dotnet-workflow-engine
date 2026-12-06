@@ -163,11 +163,13 @@ public class WorkflowDefinitionServiceTests
     public void AddActivity_ToExistingWorkflow_AddsActivitySuccessfully()
     {
         var service = CreateService();
-        var workflow = service.CreateWorkflow("wf-1", "Test");
+        service.CreateWorkflow("wf-1", "Test");
         var activity = CreateActivity();
 
         service.AddActivity("wf-1", activity);
 
+        // Each mutation creates a new immutable version, so read the latest one
+        var workflow = service.GetWorkflow("wf-1")!;
         workflow.Activities.Should().HaveCount(1);
         workflow.Activities[0].Id.Should().Be("activity-1");
     }
@@ -238,7 +240,7 @@ public class WorkflowDefinitionServiceTests
         System.Threading.Thread.Sleep(10);
         service.AddActivity("wf-1", activity);
 
-        workflow.ModifiedAt.Should().BeAfter(originalModified);
+        service.GetWorkflow("wf-1")!.ModifiedAt.Should().BeAfter(originalModified);
     }
 
     /// <summary>
@@ -249,7 +251,7 @@ public class WorkflowDefinitionServiceTests
     public void AddTransition_BetweenExistingActivities_AddsTransitionSuccessfully()
     {
         var service = CreateService();
-        var workflow = service.CreateWorkflow("wf-1", "Test");
+        service.CreateWorkflow("wf-1", "Test");
         service.AddActivity("wf-1", CreateActivity("act-1"));
         service.AddActivity("wf-1", CreateActivity("act-2"));
 
@@ -261,6 +263,7 @@ public class WorkflowDefinitionServiceTests
         };
         service.AddTransition("wf-1", transition);
 
+        var workflow = service.GetWorkflow("wf-1")!;
         workflow.Transitions.Should().HaveCount(1);
         workflow.Transitions[0].Id.Should().Be("t-1");
     }
@@ -340,12 +343,12 @@ public class WorkflowDefinitionServiceTests
     public void SetStartActivity_WithExistingActivity_SetsStartActivity()
     {
         var service = CreateService();
-        var workflow = service.CreateWorkflow("wf-1", "Test");
+        service.CreateWorkflow("wf-1", "Test");
         service.AddActivity("wf-1", CreateActivity("start"));
 
         service.SetStartActivity("wf-1", "start");
 
-        workflow.StartActivityId.Should().Be("start");
+        service.GetWorkflow("wf-1")!.StartActivityId.Should().Be("start");
     }
 
     /// <summary>
@@ -387,12 +390,12 @@ public class WorkflowDefinitionServiceTests
     public void SetEndActivity_WithExistingActivity_SetsEndActivity()
     {
         var service = CreateService();
-        var workflow = service.CreateWorkflow("wf-1", "Test");
+        service.CreateWorkflow("wf-1", "Test");
         service.AddActivity("wf-1", CreateActivity("end"));
 
         service.SetEndActivity("wf-1", "end");
 
-        workflow.EndActivityId.Should().Be("end");
+        service.GetWorkflow("wf-1")!.EndActivityId.Should().Be("end");
     }
 
     /// <summary>
@@ -403,13 +406,13 @@ public class WorkflowDefinitionServiceTests
     public void PublishWorkflow_WithValidWorkflow_PublishesSuccessfully()
     {
         var service = CreateService();
-        var workflow = service.CreateWorkflow("wf-1", "Test");
+        service.CreateWorkflow("wf-1", "Test");
         service.AddActivity("wf-1", CreateActivity("start"));
-        workflow.StartActivityId = "start";
+        service.SetStartActivity("wf-1", "start");
 
         service.PublishWorkflow("wf-1");
 
-        workflow.IsPublished.Should().BeTrue();
+        service.GetWorkflow("wf-1")!.IsPublished.Should().BeTrue();
     }
 
     /// <summary>
@@ -610,8 +613,8 @@ public class WorkflowDefinitionServiceTests
         var original = service.CreateWorkflow("original", "Original Workflow", "Original Description");
         service.AddActivity("original", CreateActivity("act-1"));
         service.AddActivity("original", CreateActivity("act-2"));
-        original.StartActivityId = "act-1";
-        original.EndActivityId = "act-2";
+        service.SetStartActivity("original", "act-1");
+        service.SetEndActivity("original", "act-2");
         service.AddTransition("original", new Transition
         {
             Id = "t-1",
@@ -653,14 +656,14 @@ public class WorkflowDefinitionServiceTests
     public void CloneWorkflow_CreatesIndependentCopy()
     {
         var service = CreateService();
-        var original = service.CreateWorkflow("original", "Original");
+        service.CreateWorkflow("original", "Original");
         service.AddActivity("original", CreateActivity("act-1"));
 
-        var cloned = service.CloneWorkflow("original", "cloned", "Cloned");
+        service.CloneWorkflow("original", "cloned", "Cloned");
         service.AddActivity("cloned", CreateActivity("act-2"));
 
-        original.Activities.Should().HaveCount(1);
-        cloned.Activities.Should().HaveCount(2);
+        service.GetWorkflow("original")!.Activities.Should().HaveCount(1);
+        service.GetWorkflow("cloned")!.Activities.Should().HaveCount(2);
     }
 
     /// <summary>

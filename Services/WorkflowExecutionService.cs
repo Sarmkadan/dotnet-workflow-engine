@@ -143,7 +143,7 @@ public class WorkflowExecutionService : IWorkflowInstanceQuery
     /// <returns>The updated <see cref="WorkflowInstance"/> after the start activity completes.</returns>
     /// <exception cref="ArgumentException">Thrown when <paramref name="instanceId"/> is null, empty, or consists only of white-space characters.</exception>
     /// <exception cref="WorkflowException">Thrown when the instance is not found or has no start activity.</exception>
-    /// <exception cref="StateException">Thrown when the instance is not in an active state.</exception>
+    /// <exception cref="StateException">Thrown when the instance is neither a draft nor active.</exception>
     public async Task<WorkflowInstance> StartAsync(string instanceId)
     {
         ArgumentNullException.ThrowIfNull(instanceId);
@@ -155,10 +155,16 @@ public class WorkflowExecutionService : IWorkflowInstanceQuery
         if (instance == null)
             throw new WorkflowException($"Instance '{instanceId}' not found", "INSTANCE_NOT_FOUND");
 
-        if (!instance.IsActive())
+        // A draft instance is started here; an instance the caller already started (Active) runs as-is.
+        // Calling Start() on an Active instance would be an invalid Active -> Active transition.
+        if (instance.Status == WorkflowStatus.Draft)
+        {
+            instance.Start();
+        }
+        else if (!instance.IsActive())
+        {
             throw new StateException("Instance is not in active state", instance.Status.ToString(), "Active");
-
-        instance.Start();
+        }
         var workflow = _definitionService.GetWorkflow(instance.WorkflowId);
         if (workflow?.StartActivityId == null)
             throw new WorkflowException("Workflow has no start activity", "NO_START_ACTIVITY");
