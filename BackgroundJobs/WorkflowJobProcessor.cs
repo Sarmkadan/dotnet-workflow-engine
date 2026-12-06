@@ -119,13 +119,26 @@ public class JobProcessorStats
 /// </summary>
 public class WorkflowJobProcessor : BackgroundService, IWorkflowJobProcessor
 {
+    /// <summary>
+    /// Maximum number of attempts per job before it is marked as permanently failed.
+    /// </summary>
+    private const int MaxRetries = 3;
+
+    /// <summary>
+    /// Delay between queue polling iterations, in milliseconds.
+    /// </summary>
+    private const int QueuePollIntervalMs = 100;
+
+    /// <summary>
+    /// Base of the exponential backoff, in seconds: delay = base ^ retryCount.
+    /// </summary>
+    private const double RetryBackoffBaseSeconds = 2;
+
     private readonly Queue<WorkflowJob> _jobQueue = new();
     private readonly ILogger<WorkflowJobProcessor> _logger;
     private readonly IServiceProvider _serviceProvider;
     private readonly JobProcessorStats _stats = new();
     private readonly object _queueLock = new();
-    private readonly int _maxRetries = 3;
-    private readonly int _processingDelayMs = 100; // Poll queue every 100ms
 
     /// <summary>
     /// Initializes a new instance of the <see cref="WorkflowJobProcessor"/> class.
@@ -197,7 +210,7 @@ public class WorkflowJobProcessor : BackgroundService, IWorkflowJobProcessor
             while (!stoppingToken.IsCancellationRequested)
             {
                 await ProcessQueueAsync(stoppingToken);
-                await Task.Delay(_processingDelayMs, stoppingToken);
+                await Task.Delay(QueuePollIntervalMs, stoppingToken);
             }
         }
         catch (OperationCanceledException)
@@ -267,17 +280,17 @@ public class WorkflowJobProcessor : BackgroundService, IWorkflowJobProcessor
             _logger.LogError(ex, "Error processing job: {JobId}", job.Id);
 
             job.RetryCount++;
-            if (job.RetryCount < _maxRetries)
+            if (job.RetryCount < MaxRetries)
             {
                 _stats.TotalRetried++;
                 // Exponential backoff: delay before retry
-                job.ScheduledFor = DateTime.UtcNow.AddSeconds(Math.Pow(2, job.RetryCount));
+                job.ScheduledFor = DateTime.UtcNow.AddSeconds(Math.Pow(RetryBackoffBaseSeconds, job.RetryCount));
                 await EnqueueAsync(job);
                 _logger.LogWarning(
                     "Job {JobId} re-queued for retry {RetryCount}/{MaxRetries}",
                     job.Id,
                     job.RetryCount,
-                    _maxRetries);
+                    MaxRetries);
             }
             else
             {
