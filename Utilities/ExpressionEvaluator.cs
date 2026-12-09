@@ -11,11 +11,20 @@ using ExecutionContext = DotNetWorkflowEngine.Models.ExecutionContext;
 namespace DotNetWorkflowEngine.Utilities;
 
 /// <summary>
-/// Provides operations for evaluating and validating conditional workflow expressions.
+/// Evaluates and validates the condition expressions used by workflow transitions.
 /// </summary>
 /// <remarks>
-/// Expressions can reference variables from an <see cref="ExecutionContext"/> and use
-/// comparison, logical, containment, and allowlisted function syntax.
+/// <para>
+/// Expressions read variables from an <see cref="ExecutionContext"/> using <c>${name}</c> references and
+/// combine them with comparison (<c>==</c>, <c>!=</c>, <c>&gt;</c>, <c>&gt;=</c>, <c>&lt;</c>, <c>&lt;=</c>),
+/// logical (<c>&amp;&amp;</c>, <c>||</c>, <c>!</c>), containment (<c>contains</c>), and allowlisted function
+/// (<c>len</c>, <c>upper</c>, <c>lower</c>, <c>now</c>, <c>coalesce</c>, <c>contains</c>) syntax.
+/// </para>
+/// <para>
+/// The evaluator is stateless and static. It does not throw for most malformed input; see
+/// <see cref="Evaluate(string, ExecutionContext)"/> for the exact rules. See <c>docs/conditions.md</c> for the
+/// full syntax reference.
+/// </para>
 /// </remarks>
 public class ExpressionEvaluator
 {
@@ -49,16 +58,41 @@ public class ExpressionEvaluator
     };
 
     /// <summary>
-    /// Evaluates a conditional expression against the variables in <paramref name="context"/>.
+    /// Evaluates a condition expression against the variables in <paramref name="context"/>.
     /// </summary>
-    /// <param name="expression">The expression to evaluate. Null or blank expressions evaluate to <see langword="true"/>.</param>
+    /// <param name="expression">
+    /// The expression to evaluate. A <see langword="null"/>, empty, or whitespace-only expression evaluates to
+    /// <see langword="true"/>.
+    /// </param>
     /// <param name="context">The execution context that supplies variable values.</param>
     /// <returns><see langword="true"/> when the expression holds; otherwise <see langword="false"/>.</returns>
     /// <exception cref="ArgumentNullException"><paramref name="context"/> is <see langword="null"/>.</exception>
-    /// <exception cref="ArgumentException">The expression exceeds the maximum allowed length.</exception>
+    /// <exception cref="ArgumentException">The expression is longer than 1024 characters.</exception>
+    /// <exception cref="InvalidOperationException">A function call nests more than 20 levels deep.</exception>
     /// <remarks>
+    /// <para>
+    /// <b>Evaluation rules.</b> Literals <c>true</c>/<c>1</c> are <see langword="true"/> and <c>false</c>/<c>0</c>
+    /// are <see langword="false"/>. <c>&amp;&amp;</c> is checked before <c>||</c> and the expression is split on
+    /// the operator text, so <c>||</c> binds more tightly than <c>&amp;&amp;</c> and parentheses are not supported.
+    /// Operator text inside quoted strings is not protected. Comparisons are ordinal and case-sensitive for
+    /// strings; numeric operators parse both sides as invariant-culture doubles.
+    /// </para>
+    /// <para>
+    /// <b>Missing variables.</b> A reference to a variable that is not in <paramref name="context"/> is
+    /// <see langword="null"/>. A bare reference to it is <see langword="false"/>. Comparisons against it are
+    /// <see langword="false"/> for every operator, including <c>!=</c>.
+    /// </para>
+    /// <para>
+    /// <b>Unrecognized input.</b> An expression that matches no supported form, such as <c>foo</c> or <c>${a</c>,
+    /// evaluates to <see langword="true"/>. <see cref="ValidateExpression"/> reports these as errors, so
+    /// validate expressions at load time rather than relying on this result.
+    /// </para>
+    /// <para>
+    /// <b>Side effects.</b> Each call to an allowlisted function stores its result in the context as
+    /// <c>_&lt;function&gt;_result</c> (for example <c>_len_result</c>), even when the result is <see langword="false"/>.
     /// Results are not cached. Each evaluation depends on the variable values in <paramref name="context"/>,
     /// so caching by expression text alone would return stale results for other contexts.
+    /// </para>
     /// </remarks>
     public static bool Evaluate(string expression, ExecutionContext context)
     {
@@ -611,18 +645,26 @@ public class ExpressionEvaluator
     }
 
     /// <summary>
-    /// Validates the syntax and permitted function names of an expression.
+    /// Validates the syntax and permitted function names of a condition expression without evaluating it.
     /// </summary>
     /// <param name="expression">
     /// The expression to validate. A <see langword="null"/>, empty, or whitespace-only expression is valid.
     /// </param>
     /// <param name="errors">
-    /// When this method returns, contains descriptions of any validation errors that were found.
+    /// When this method returns, contains a description of each validation error found. The list is empty
+    /// when the expression is valid. It is never <see langword="null"/>.
     /// </param>
     /// <returns>
     /// <see langword="true"/> when <paramref name="expression"/> is valid; otherwise,
     /// <see langword="false"/>.
     /// </returns>
+    /// <remarks>
+    /// The check is shallow. It rejects expressions longer than 1024 characters, unbalanced <c>{</c>/<c>}</c>,
+    /// expressions with no operator, variable reference, or function call, and function names outside the
+    /// allowlist. It does not parse operands or check variable names. A bare <c>1</c> or <c>0</c> is reported as
+    /// invalid even though <see cref="Evaluate(string, ExecutionContext)"/> accepts it. Validation does not
+    /// detect the unrecognized-input case, so an expression can be valid here and still not match any supported form.
+    /// </remarks>
     public static bool ValidateExpression(string expression, out List<string> errors)
     {
         errors = new List<string>();
