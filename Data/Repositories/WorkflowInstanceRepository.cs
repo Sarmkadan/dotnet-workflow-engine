@@ -10,16 +10,32 @@ using System.Threading.Tasks;
 using DotNetWorkflowEngine.Enums;
 using DotNetWorkflowEngine.Exceptions;
 using DotNetWorkflowEngine.Models;
+using Microsoft.Extensions.Logging;
+using Microsoft.Extensions.Logging.Abstractions;
 
 namespace DotNetWorkflowEngine.Data.Repositories;
 
 /// <summary>
 /// Repository for workflow instance persistence.
 /// </summary>
+/// <remarks>
+/// Logs only identifiers, statuses and versions at Debug/Trace level. Instance payloads, variables and
+/// error messages are never written to the log.
+/// </remarks>
 public class WorkflowInstanceRepository : IRepository<WorkflowInstance>
 {
     private readonly Dictionary<string, WorkflowInstance> _instances = new();
     private readonly object _syncRoot = new();
+    private readonly ILogger<WorkflowInstanceRepository> _logger;
+
+    /// <summary>
+    /// Initializes a new instance of the <see cref="WorkflowInstanceRepository"/> class.
+    /// </summary>
+    /// <param name="logger">Optional logger. When omitted, logging is disabled.</param>
+    public WorkflowInstanceRepository(ILogger<WorkflowInstanceRepository>? logger = null)
+    {
+        _logger = logger ?? NullLogger<WorkflowInstanceRepository>.Instance;
+    }
 
     /// <summary>
     /// Gets an instance by ID. The returned instance is an independent clone: mutating it has no
@@ -62,10 +78,14 @@ public class WorkflowInstanceRepository : IRepository<WorkflowInstance>
         lock (_syncRoot)
         {
             if (_instances.ContainsKey(entity.Id))
+            {
+                Log.DuplicateAdd(_logger, entity.Id, _instances[entity.Id].Version);
                 throw new WorkflowConcurrencyException(entity.Id, entity.Version, _instances[entity.Id].Version);
+            }
 
             entity.Version = 0;
             _instances[entity.Id] = entity.Clone();
+            Log.InstanceAdded(_logger, entity.Id, entity.WorkflowId, entity.Status, entity.Version);
         }
 
         return Task.CompletedTask;
@@ -95,20 +115,37 @@ public class WorkflowInstanceRepository : IRepository<WorkflowInstance>
         lock (_syncRoot)
         {
             if (!_instances.TryGetValue(entity.Id, out var existing))
+            {
+                Log.UpdateNotFound(_logger, entity.Id);
                 throw new WorkflowInstanceNotFoundException(entity.Id);
+            }
 
             if (existing.Version != entity.Version)
+            {
+                Log.VersionConflict(_logger, "UpdateAsync", entity.Id, entity.Version, existing.Version);
                 throw new WorkflowConcurrencyException(entity.Id, entity.Version, existing.Version);
+            }
+
+            Log.VersionMatched(_logger, "UpdateAsync", entity.Id, entity.Version);
 
             // Status is a plain settable property, so a caller could bypass TransitionTo. Enforce the
             // state machine against the stored status here as well. Re-saving an unchanged status is allowed.
-            if (entity.Status != existing.Status && !WorkflowStatusMachine.IsValidTransition(existing.Status, entity.Status))
-                throw new WorkflowStatusTransitionException(existing.Status, entity.Status, entity.Id);
+            if (entity.Status != existing.Status)
+            {
+                if (!WorkflowStatusMachine.IsValidTransition(existing.Status, entity.Status))
+                {
+                    Log.TransitionRejected(_logger, entity.Id, existing.Status, entity.Status);
+                    throw new WorkflowStatusTransitionException(existing.Status, entity.Status, entity.Id);
+                }
+
+                Log.StatusTransition(_logger, entity.Id, existing.Status, entity.Status);
+            }
 
             // Compare succeeded: increment version and store an independent clone of the new
             // state so the caller's own reference can no longer mutate persisted data directly.
             entity.Version++;
             _instances[entity.Id] = entity.Clone();
+            Log.InstanceUpdated(_logger, entity.Id, entity.Status, entity.Version);
         }
 
         return Task.CompletedTask;
@@ -126,7 +163,14 @@ public class WorkflowInstanceRepository : IRepository<WorkflowInstance>
 
         lock (_syncRoot)
         {
-            _instances.Remove(id);
+            if (_instances.Remove(id))
+            {
+                Log.InstanceDeleted(_logger, id);
+            }
+            else
+            {
+                Log.DeleteNotFound(_logger, id);
+            }
         }
 
         return Task.CompletedTask;
@@ -148,10 +192,22 @@ public class WorkflowInstanceRepository : IRepository<WorkflowInstance>
 
         lock (_syncRoot)
         {
-            if (_instances.TryGetValue(id, out var existing) && existing.Version != expectedVersion)
-                throw new WorkflowConcurrencyException(id, expectedVersion, existing.Version);
+            if (_instances.TryGetValue(id, out var existing))
+            {
+                if (existing.Version != expectedVersion)
+                {
+                    Log.VersionConflict(_logger, "DeleteWithConcurrencyCheckAsync", id, expectedVersion, existing.Version);
+                    throw new WorkflowConcurrencyException(id, expectedVersion, existing.Version);
+                }
 
-            _instances.Remove(id);
+                Log.VersionMatched(_logger, "DeleteWithConcurrencyCheckAsync", id, expectedVersion);
+                _instances.Remove(id);
+                Log.InstanceDeleted(_logger, id);
+            }
+            else
+            {
+                Log.DeleteNotFound(_logger, id);
+            }
         }
 
         return Task.CompletedTask;
@@ -371,9 +427,127 @@ public class WorkflowInstanceRepository : IRepository<WorkflowInstance>
     {
         lock (_syncRoot)
         {
+            Log.StoreCleared(_logger, _instances.Count);
             _instances.Clear();
         }
 
         return Task.CompletedTask;
+    }
+
+    /// <summary>
+    /// High-performance log message definitions. Payloads are deliberately absent: only identifiers,
+    /// statuses, versions and counts are logged.
+    /// </summary>
+    private static class Log
+    {
+        private static readonly Action<ILogger, string, string, WorkflowStatus, int, Exception?> _instanceAdded =
+            LoggerMessage.Define<string, string, WorkflowStatus, int>(
+                LogLevel.Debug,
+                new EventId(1001, nameof(InstanceAdded)),
+                "Instance {InstanceId} (workflow {WorkflowId}) added with status {Status}, version {Version}");
+
+        private static readonly Action<ILogger, string, WorkflowStatus, int, Exception?> _instanceUpdated =
+            LoggerMessage.Define<string, WorkflowStatus, int>(
+                LogLevel.Debug,
+                new EventId(1002, nameof(InstanceUpdated)),
+                "Instance {InstanceId} persisted with status {Status}, version {Version}");
+
+        private static readonly Action<ILogger, string, WorkflowStatus, WorkflowStatus, Exception?> _statusTransition =
+            LoggerMessage.Define<string, WorkflowStatus, WorkflowStatus>(
+                LogLevel.Debug,
+                new EventId(1003, nameof(StatusTransition)),
+                "Instance {InstanceId} status transition {OldStatus} -> {NewStatus}");
+
+        private static readonly Action<ILogger, string, WorkflowStatus, WorkflowStatus, Exception?> _transitionRejected =
+            LoggerMessage.Define<string, WorkflowStatus, WorkflowStatus>(
+                LogLevel.Debug,
+                new EventId(1004, nameof(TransitionRejected)),
+                "Instance {InstanceId} status transition {OldStatus} -> {NewStatus} rejected by state machine");
+
+        private static readonly Action<ILogger, string, string, int, int, Exception?> _versionConflict =
+            LoggerMessage.Define<string, string, int, int>(
+                LogLevel.Debug,
+                new EventId(1005, nameof(VersionConflict)),
+                "Version conflict in {Operation} for instance {InstanceId}: expected {ExpectedVersion}, stored {ActualVersion}");
+
+        private static readonly Action<ILogger, string, string, int, Exception?> _versionMatched =
+            LoggerMessage.Define<string, string, int>(
+                LogLevel.Trace,
+                new EventId(1006, nameof(VersionMatched)),
+                "Version check passed in {Operation} for instance {InstanceId}: version {Version}");
+
+        private static readonly Action<ILogger, string, Exception?> _instanceDeleted =
+            LoggerMessage.Define<string>(
+                LogLevel.Debug,
+                new EventId(1007, nameof(InstanceDeleted)),
+                "Instance {InstanceId} deleted");
+
+        private static readonly Action<ILogger, string, int, Exception?> _duplicateAdd =
+            LoggerMessage.Define<string, int>(
+                LogLevel.Debug,
+                new EventId(1008, nameof(DuplicateAdd)),
+                "Add rejected: instance {InstanceId} already exists at version {Version}");
+
+        private static readonly Action<ILogger, string, Exception?> _updateNotFound =
+            LoggerMessage.Define<string>(
+                LogLevel.Debug,
+                new EventId(1009, nameof(UpdateNotFound)),
+                "Update rejected: instance {InstanceId} not found");
+
+        private static readonly Action<ILogger, string, Exception?> _deleteNotFound =
+            LoggerMessage.Define<string>(
+                LogLevel.Debug,
+                new EventId(1010, nameof(DeleteNotFound)),
+                "Delete requested for instance {InstanceId}, which is not stored");
+
+        private static readonly Action<ILogger, int, Exception?> _storeCleared =
+            LoggerMessage.Define<int>(
+                LogLevel.Debug,
+                new EventId(1011, nameof(StoreCleared)),
+                "Instance store cleared: {Count} instance(s) removed");
+
+        /// <summary>Logs a newly added instance.</summary>
+        public static void InstanceAdded(ILogger logger, string instanceId, string workflowId, WorkflowStatus status, int version)
+            => _instanceAdded(logger, instanceId, workflowId, status, version, null);
+
+        /// <summary>Logs an instance state persisted by an update.</summary>
+        public static void InstanceUpdated(ILogger logger, string instanceId, WorkflowStatus status, int version)
+            => _instanceUpdated(logger, instanceId, status, version, null);
+
+        /// <summary>Logs an accepted status change from the stored status to the new status.</summary>
+        public static void StatusTransition(ILogger logger, string instanceId, WorkflowStatus oldStatus, WorkflowStatus newStatus)
+            => _statusTransition(logger, instanceId, oldStatus, newStatus, null);
+
+        /// <summary>Logs a status change refused by <see cref="WorkflowStatusMachine"/>.</summary>
+        public static void TransitionRejected(ILogger logger, string instanceId, WorkflowStatus oldStatus, WorkflowStatus newStatus)
+            => _transitionRejected(logger, instanceId, oldStatus, newStatus, null);
+
+        /// <summary>Logs a failed compare-and-swap on the instance version.</summary>
+        public static void VersionConflict(ILogger logger, string operation, string instanceId, int expectedVersion, int actualVersion)
+            => _versionConflict(logger, operation, instanceId, expectedVersion, actualVersion, null);
+
+        /// <summary>Logs a successful compare-and-swap on the instance version.</summary>
+        public static void VersionMatched(ILogger logger, string operation, string instanceId, int version)
+            => _versionMatched(logger, operation, instanceId, version, null);
+
+        /// <summary>Logs the removal of an instance.</summary>
+        public static void InstanceDeleted(ILogger logger, string instanceId)
+            => _instanceDeleted(logger, instanceId, null);
+
+        /// <summary>Logs an add refused because the instance already exists.</summary>
+        public static void DuplicateAdd(ILogger logger, string instanceId, int storedVersion)
+            => _duplicateAdd(logger, instanceId, storedVersion, null);
+
+        /// <summary>Logs an update refused because the instance does not exist.</summary>
+        public static void UpdateNotFound(ILogger logger, string instanceId)
+            => _updateNotFound(logger, instanceId, null);
+
+        /// <summary>Logs a delete for an instance that is not stored.</summary>
+        public static void DeleteNotFound(ILogger logger, string instanceId)
+            => _deleteNotFound(logger, instanceId, null);
+
+        /// <summary>Logs the removal of every stored instance.</summary>
+        public static void StoreCleared(ILogger logger, int count)
+            => _storeCleared(logger, count, null);
     }
 }
