@@ -7,6 +7,8 @@ using System.Threading;
 using DotNetWorkflowEngine.Enums;
 using DotNetWorkflowEngine.Exceptions;
 using DotNetWorkflowEngine.Models;
+using Microsoft.Extensions.Logging;
+using Microsoft.Extensions.Logging.Abstractions;
 using ExecutionContext = DotNetWorkflowEngine.Models.ExecutionContext;
 
 namespace DotNetWorkflowEngine.Services;
@@ -14,11 +16,46 @@ namespace DotNetWorkflowEngine.Services;
 /// <summary>
 /// Service for executing activities and managing activity handlers.
 /// </summary>
+/// <remarks>
+/// Each call to <see cref="ExecuteAsync"/> produces one <see cref="System.Diagnostics.Activity"/> span on the
+/// <see cref="ActivitySourceName"/> source, named <see cref="StepSpanName"/>. The span carries the tags
+/// <see cref="StepIdTag"/>, <see cref="StepAttemptTag"/> and <see cref="StepOutcomeTag"/>. Subscribe with an
+/// <see cref="System.Diagnostics.ActivityListener"/> or an OpenTelemetry <c>AddSource(ActivitySourceName)</c> call.
+/// </remarks>
 public class ActivityService
 {
+    /// <summary>
+    /// Name of the <see cref="System.Diagnostics.ActivitySource"/> used for step spans.
+    /// </summary>
+    public const string ActivitySourceName = "DotNetWorkflowEngine";
+
+    /// <summary>
+    /// Name of the span created for each step execution.
+    /// </summary>
+    public const string StepSpanName = "workflow.step.execute";
+
+    /// <summary>
+    /// Span tag holding the step (activity) identifier.
+    /// </summary>
+    public const string StepIdTag = "workflow.step.id";
+
+    /// <summary>
+    /// Span tag holding the attempt number the step finished on (1-based; 0 when rejected before any attempt).
+    /// </summary>
+    public const string StepAttemptTag = "workflow.step.attempt";
+
+    /// <summary>
+    /// Span tag holding the step outcome: the <see cref="ActivityStatus"/> name, <c>Rejected</c> when the circuit is open,
+    /// or <c>Failed</c> when the call throws.
+    /// </summary>
+    public const string StepOutcomeTag = "workflow.step.outcome";
+
+    private static readonly System.Diagnostics.ActivitySource StepActivitySource = new(ActivitySourceName);
+
     private readonly Dictionary<string, IActivityHandler> _handlers = new();
     private readonly RetryPolicyService _retryPolicyService;
     private readonly CircuitBreakerService? _circuitBreaker;
+    private readonly ILogger<ActivityService> _logger;
 
     /// <summary>
     /// Interface for activity handlers.
@@ -42,13 +79,21 @@ public class ActivityService
     /// The optional circuit breaker that guards handler invocations, keyed by <see cref="Activity.HandlerType"/>.
     /// When <see langword="null"/>, activities execute without circuit protection.
     /// </param>
+    /// <param name="logger">
+    /// The optional logger. Retries are logged at warning level; final failures and timeouts at error level.
+    /// When <see langword="null"/>, nothing is logged.
+    /// </param>
     /// <exception cref="ArgumentNullException">Thrown when retry policy service is null.</exception>
-    public ActivityService(RetryPolicyService retryPolicyService, CircuitBreakerService? circuitBreaker = null)
+    public ActivityService(
+        RetryPolicyService retryPolicyService,
+        CircuitBreakerService? circuitBreaker = null,
+        ILogger<ActivityService>? logger = null)
     {
         ArgumentNullException.ThrowIfNull(retryPolicyService);
 
         _retryPolicyService = retryPolicyService;
         _circuitBreaker = circuitBreaker;
+        _logger = logger ?? NullLogger<ActivityService>.Instance;
     }
 
     /// <summary>
@@ -118,6 +163,42 @@ public class ActivityService
 
         var retryConfig = BuildRetryConfig(activity);
 
+        // Tags are passed at creation so listeners and samplers see the step id from ActivityStarted onward.
+        using var span = StepActivitySource.StartActivity(
+            name: StepSpanName,
+            kind: System.Diagnostics.ActivityKind.Internal,
+            tags: new System.Diagnostics.ActivityTagsCollection { { StepIdTag, activity.Id } });
+
+        try
+        {
+            var result = await ExecuteGuardedAsync(activity, context, retryConfig);
+
+            span?.SetTag(StepAttemptTag, result.AttemptNumber);
+            span?.SetTag(StepOutcomeTag, result.Status.ToString());
+            if (result.Status == ActivityStatus.Timeout)
+            {
+                span?.SetStatus(System.Diagnostics.ActivityStatusCode.Error, "Step timed out");
+            }
+
+            return result;
+        }
+        catch (Exception ex)
+        {
+            var attempt = ex is ActivityException activityEx ? activityEx.AttemptNumber : 0;
+            var rejected = ex is ActivityException { InnerException: CircuitOpenException };
+
+            span?.SetTag(StepAttemptTag, attempt);
+            span?.SetTag(StepOutcomeTag, rejected ? "Rejected" : "Failed");
+            span?.SetStatus(System.Diagnostics.ActivityStatusCode.Error, ex.Message);
+            throw;
+        }
+    }
+
+    /// <summary>
+    /// Runs the activity through the circuit breaker (when it applies) and then its retry loop.
+    /// </summary>
+    private async Task<ActivityResult> ExecuteGuardedAsync(Activity activity, ExecutionContext context, Models.RetryPolicyConfig retryConfig)
+    {
         if (_circuitBreaker is null || !IsCircuitGuarded(activity, context))
         {
             return await ExecuteWithRetriesAsync(activity, context, retryConfig);
@@ -208,6 +289,9 @@ public class ActivityService
                     {
                         // Timeouts are terminal: the attempt's window is spent, so the call returns without retrying.
                         result.SetTimeout();
+                        _logger.LogError(
+                            "Activity {ActivityId} timed out after {TimeoutSeconds}s on attempt {Attempt}/{MaxAttempts}",
+                            activity.Id, activity.TimeoutSeconds, attemptNumber, retryConfig.MaxAttempts);
                         return result;
                     }
                 }
@@ -229,6 +313,11 @@ public class ActivityService
                         ? $"Activity '{activity.Id}' failed after {attemptNumber} attempt(s), retry attempts exhausted: {ex.Message}"
                         : $"Activity '{activity.Id}' failed after {attemptNumber} attempt(s): {ex.Message}";
 
+                    _logger.LogError(
+                        ex,
+                        "Activity {ActivityId} failed on attempt {Attempt}/{MaxAttempts}; no retries left",
+                        activity.Id, attemptNumber, retryConfig.MaxAttempts);
+
                     throw new ActivityException(
                         message,
                         activity.Id,
@@ -240,9 +329,17 @@ public class ActivityService
 
                 // Wait before retry
                 var delayMs = retryConfig.CalculateDelayMs(attemptNumber);
+                _logger.LogWarning(
+                    ex,
+                    "Activity {ActivityId} attempt {Attempt}/{MaxAttempts} failed with {ExceptionType}; retrying in {DelayMs} ms",
+                    activity.Id, attemptNumber, retryConfig.MaxAttempts, ex.GetType().Name, delayMs);
                 await Task.Delay(delayMs);
             }
         }
+
+        _logger.LogError(
+            "Activity {ActivityId} exhausted all {MaxAttempts} retry attempts",
+            activity.Id, retryConfig.MaxAttempts);
 
         throw new ActivityException(
             $"Activity '{activity.Id}' exhausted all retry attempts",

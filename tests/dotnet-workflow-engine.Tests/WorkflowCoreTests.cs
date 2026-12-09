@@ -150,7 +150,7 @@ public class WorkflowCoreTests
         var mockWorkflowDefinitionService = new Mock<WorkflowDefinitionService>();
         var mockAuditRepository = new Mock<IAuditRepository>();
         var mockAuditService = new Mock<AuditService>(mockAuditRepository.Object);
-        var mockActivityService = new Mock<ActivityService>(new RetryPolicyService(), null);
+        var mockActivityService = new Mock<ActivityService>(new RetryPolicyService(), null, null);
 
         // Setup mock WorkflowDefinitionService
         var workflow = new Workflow
@@ -165,7 +165,7 @@ public class WorkflowCoreTests
         mockWorkflowDefinitionService.Setup(s => s.GetWorkflow(workflowId)).Returns(workflow);
 
         // Setup mock ActivityService to throw an exception
-        mockActivityService = new Mock<ActivityService>(new RetryPolicyService(), null);
+        mockActivityService = new Mock<ActivityService>(new RetryPolicyService(), null, null);
         mockActivityService
             .Setup(s => s.ExecuteAsync(It.Is<Activity>(a => a.Id == activityId), It.IsAny<WorkflowExecutionContext>()))
             .ThrowsAsync(new InvalidOperationException("Simulated activity failure"));
