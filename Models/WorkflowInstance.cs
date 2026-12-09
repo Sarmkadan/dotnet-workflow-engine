@@ -87,7 +87,7 @@ public class WorkflowInstance
     /// <param name="definitionVersion">The version of the workflow definition to pin this instance to.</param>
     public WorkflowInstance(string workflowId, string? correlationId = null, int definitionVersion = 1)
     {
-        ArgumentException.ThrowIfNullOrEmpty(nameof(workflowId));
+        ArgumentException.ThrowIfNullOrEmpty(workflowId);
         Id = Guid.NewGuid().ToString();
         WorkflowId = workflowId;
         CorrelationId = correlationId ?? Id;
@@ -251,18 +251,17 @@ public class WorkflowInstance
     /// </summary>
     /// <param name="newStatus">The target status to transition to.</param>
     /// <param name="reason">Optional reason for the status change.</param>
-    /// <exception cref="WorkflowStatusTransitionException">Thrown when the transition is invalid.</exception>
+    /// <remarks>
+    /// <see cref="Version"/> is not changed here. It belongs to the persistence layer and is advanced only
+    /// by a successful compare-and-swap in the repository, so a loaded instance can be transitioned and saved.
+    /// </remarks>
+    /// <exception cref="WorkflowStatusTransitionException">Thrown when the transition is invalid, including any transition out of a terminal state.</exception>
     public void TransitionTo(WorkflowStatus newStatus, string? reason = null)
     {
-        ArgumentNullException.ThrowIfNull(newStatus);
-
         if (!WorkflowStatusMachine.IsValidTransition(Status, newStatus))
         {
             throw new WorkflowStatusTransitionException(Status, newStatus, Id);
         }
-
-        // Perform the transition with optimistic concurrency
-        Version++;
 
         switch (newStatus)
         {
