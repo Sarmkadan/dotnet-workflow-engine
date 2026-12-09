@@ -40,9 +40,9 @@
 - **Remarks**: Each entry must be a fully qualified exception type name (e.g., `"System.TimeoutException"`). Empty list implies no exception-based retry filtering.
 
 ### `RetryOnTimeout`
-- **Purpose**: Gets or sets whether to retry on timeout exceptions.
+- **Purpose**: Gets or sets whether a timeout is considered retryable.
 - **Type**: `bool`
-- **Remarks**: Defaults to `false`. Ignored if `RetryableExceptionTypes` is non-empty.
+- **Remarks**: Defaults to `true`. This is stored configuration only: `ActivityService` never retries a timed-out attempt (a timeout is terminal), and `RetryPolicyConfig.ShouldRetry` does not read it.
 
 ### `CalculateDelayMs(int attempt)`
 - **Purpose**: Computes the delay in milliseconds for the given retry attempt.
