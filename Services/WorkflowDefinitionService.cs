@@ -65,9 +65,11 @@ public class WorkflowDefinitionService
     /// <exception cref="ArgumentNullException">Thrown when <paramref name="workflow"/> is <see langword="null"/>.</exception>
     /// <exception cref="ValidationException">Thrown when the workflow identifier or name is null, empty, or whitespace.</exception>
     /// <remarks>
-    /// Only the identifier and name are checked here, so draft workflows can be registered before they have activities.
-    /// Full validation happens when the workflow is published, validated, or updated.
+    /// The structural invariants enforced by <see cref="Workflow.EnsureDefinitionInvariants"/> are checked here, so a
+    /// definition with duplicate activity IDs, dangling transitions, or cycles is never registered.
+    /// Draft workflows without activities are still accepted. Full validation happens when the workflow is published or updated.
     /// </remarks>
+    /// <exception cref="InvalidOperationException">Thrown when the workflow has duplicate activity IDs, dangling transitions, or a cycle.</exception>
     public void AddWorkflow(Workflow workflow)
     {
         ArgumentNullException.ThrowIfNull(workflow);
@@ -77,6 +79,8 @@ public class WorkflowDefinitionService
 
         if (string.IsNullOrWhiteSpace(workflow.Name))
             throw new ValidationException("Workflow name cannot be empty", "INVALID_NAME");
+
+        workflow.EnsureDefinitionInvariants();
 
         _workflows[workflow.Id] = workflow;
 

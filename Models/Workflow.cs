@@ -197,13 +197,140 @@ namespace DotNetWorkflowEngine.Models;
     }
 
     /// <summary>
+    /// Enforces the structural invariants of this definition, failing fast with a typed exception
+    /// on the first violation. Unlike <see cref="Validate"/>, which collects every problem as text,
+    /// this method is intended as a guard before a definition is registered or published.
+    /// </summary>
+    /// <remarks>
+    /// Checks are performed in this order:
+    /// <list type="number">
+    /// <item>Arguments (<see cref="ArgumentException"/>): the workflow <see cref="Id"/> and <see cref="Name"/>,
+    /// the <see cref="Activity.Id"/> and <see cref="Activity.Name"/> of every activity, the
+    /// <see cref="Transition.Id"/> and endpoints of every transition, and that no list entry is <see langword="null"/>.</item>
+    /// <item>Duplicate activity IDs (<see cref="InvalidOperationException"/>).</item>
+    /// <item>Transitions referencing unknown activities (<see cref="InvalidOperationException"/>).</item>
+    /// <item>Cycles (<see cref="InvalidOperationException"/>). Definitions must be acyclic; a self-loop counts as a cycle.</item>
+    /// </list>
+    /// An empty graph is allowed, so draft workflows can be registered before they are built.
+    /// </remarks>
+    /// <exception cref="ArgumentException">An identifier or name is null, empty, or whitespace, or a collection entry is <see langword="null"/>.</exception>
+    /// <exception cref="InvalidOperationException">The graph contains duplicate activity IDs, dangling transition endpoints, or a cycle.</exception>
+    public void EnsureDefinitionInvariants()
+    {
+        if (string.IsNullOrWhiteSpace(Id))
+            throw new ArgumentException("Workflow ID cannot be null, empty, or whitespace.", nameof(Id));
+
+        if (string.IsNullOrWhiteSpace(Name))
+            throw new ArgumentException($"Workflow '{Id}' name cannot be null, empty, or whitespace.", nameof(Name));
+
+        if (Activities is null)
+            throw new ArgumentException($"Workflow '{Id}' activities collection cannot be null.", nameof(Activities));
+
+        if (Transitions is null)
+            throw new ArgumentException($"Workflow '{Id}' transitions collection cannot be null.", nameof(Transitions));
+
+        for (var i = 0; i < Activities.Count; i++)
+        {
+            var activity = Activities[i];
+            if (activity is null)
+                throw new ArgumentException($"Workflow '{Id}' Activities[{i}] cannot be null.", nameof(Activities));
+
+            if (string.IsNullOrWhiteSpace(activity.Id))
+                throw new ArgumentException($"Workflow '{Id}' Activities[{i}] ID cannot be null, empty, or whitespace.", nameof(Activities));
+
+            if (string.IsNullOrWhiteSpace(activity.Name))
+                throw new ArgumentException($"Activity '{activity.Id}' name cannot be null, empty, or whitespace.", nameof(Activities));
+        }
+
+        for (var i = 0; i < Transitions.Count; i++)
+        {
+            var transition = Transitions[i];
+            if (transition is null)
+                throw new ArgumentException($"Workflow '{Id}' Transitions[{i}] cannot be null.", nameof(Transitions));
+
+            if (string.IsNullOrWhiteSpace(transition.Id))
+                throw new ArgumentException($"Workflow '{Id}' Transitions[{i}] ID cannot be null, empty, or whitespace.", nameof(Transitions));
+
+            if (string.IsNullOrWhiteSpace(transition.FromActivityId))
+                throw new ArgumentException($"Transition '{transition.Id}' source activity ID cannot be null, empty, or whitespace.", nameof(Transitions));
+
+            if (string.IsNullOrWhiteSpace(transition.ToActivityId))
+                throw new ArgumentException($"Transition '{transition.Id}' target activity ID cannot be null, empty, or whitespace.", nameof(Transitions));
+        }
+
+        var activityIds = new HashSet<string>(StringComparer.Ordinal);
+        foreach (var activity in Activities)
+        {
+            if (!activityIds.Add(activity.Id))
+                throw new InvalidOperationException($"Workflow '{Id}' has duplicate activity ID '{activity.Id}'. Activity IDs must be unique.");
+        }
+
+        foreach (var transition in Transitions)
+        {
+            if (!activityIds.Contains(transition.FromActivityId))
+                throw new InvalidOperationException($"Transition '{transition.Id}' references unknown source activity '{transition.FromActivityId}'.");
+
+            if (!activityIds.Contains(transition.ToActivityId))
+                throw new InvalidOperationException($"Transition '{transition.Id}' references unknown target activity '{transition.ToActivityId}'.");
+        }
+
+        EnsureAcyclic(activityIds);
+    }
+
+    /// <summary>
+    /// Verifies that the transition graph has no cycles using Kahn's algorithm: repeatedly remove
+    /// activities with no incoming edges; if any activity survives, it is part of or downstream of a cycle.
+    /// Assumes every transition endpoint has already been checked against <paramref name="activityIds"/>.
+    /// </summary>
+    private void EnsureAcyclic(HashSet<string> activityIds)
+    {
+        var inDegree = activityIds.ToDictionary(id => id, _ => 0, StringComparer.Ordinal);
+        foreach (var transition in Transitions)
+        {
+            inDegree[transition.ToActivityId]++;
+        }
+
+        var outgoing = Transitions.ToLookup(t => t.FromActivityId, StringComparer.Ordinal);
+        var ready = new Queue<string>(inDegree.Where(kv => kv.Value == 0).Select(kv => kv.Key));
+        var removed = 0;
+
+        while (ready.Count > 0)
+        {
+            var current = ready.Dequeue();
+            removed++;
+
+            foreach (var transition in outgoing[current])
+            {
+                if (--inDegree[transition.ToActivityId] == 0)
+                {
+                    ready.Enqueue(transition.ToActivityId);
+                }
+            }
+        }
+
+        if (removed == activityIds.Count)
+        {
+            return;
+        }
+
+        var cyclic = inDegree.Where(kv => kv.Value > 0).Select(kv => kv.Key).OrderBy(id => id, StringComparer.Ordinal);
+        throw new InvalidOperationException(
+            $"Workflow '{Id}' contains a cycle, which is not allowed. Activities on or after the cycle: {string.Join(", ", cyclic)}.");
+    }
+
+    /// <summary>
     /// Marks the workflow as ready for execution.
     /// </summary>
+    /// <exception cref="ArgumentException">Thrown when a structural invariant on identifiers or names is violated.</exception>
+    /// <exception cref="InvalidOperationException">Thrown when the graph has duplicate IDs, dangling transitions, or a cycle.</exception>
+    /// <exception cref="Exceptions.ValidationException">Thrown when the workflow fails <see cref="Validate"/>.</exception>
     /// <summary>
         /// XML doc comments go here
         /// </summary>
         public void Publish()
     {
+        EnsureDefinitionInvariants();
+
         if (Validate(out var errors))
         {
             Status = WorkflowStatus.Active;
