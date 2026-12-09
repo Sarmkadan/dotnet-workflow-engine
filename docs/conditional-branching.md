@@ -14,7 +14,7 @@ The service is implemented in `Services/ConditionalBranchingService.cs`. Its res
 
 An empty string is a non-null condition, so it is treated as a conditional expression. Expression evaluation determines whether it matches.
 
-Expression syntax is provided by `ExpressionEvaluator`. Expressions read values from `ExecutionContext.Variables`; for example, `${amount} >= 100` compares the `amount` variable with `100`.
+Expression syntax is provided by `ExpressionEvaluator` and is documented in [Condition expressions](conditions.md). Expressions read values from `ExecutionContext.Variables`; for example, `${amount} >= 100` compares the `amount` variable with `100`.
 
 ## Public API
 
