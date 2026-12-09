@@ -75,12 +75,23 @@ public class ActivityService
     /// <param name="context">The execution context.</param>
     /// <returns>A task representing the asynchronous operation, returning the <see cref="ActivityResult"/>.</returns>
     /// <remarks>
-    /// <see cref="Activity.TimeoutSeconds"/> is enforced per attempt: each retry iteration gets
-    /// its own <see cref="CancellationTokenSource"/> window rather than sharing a budget across
-    /// the whole call. The worst-case total run time is therefore up to
-    /// <c>MaxAttempts * TimeoutSeconds</c> plus retry delays, not a single
-    /// <c>TimeoutSeconds</c> window. Callers who need to bound the total execution time must
-    /// impose their own outer cancellation/timeout around this call.
+    /// <see cref="Activity.TimeoutSeconds"/> is a per-attempt budget, not a budget for the whole call.
+    /// Each attempt starts its own window of <c>TimeoutSeconds</c>; retry delays are not counted against any window.
+    /// <para>
+    /// A timed-out attempt is terminal: the result is <see cref="ActivityStatus.Timeout"/> and no further attempts
+    /// are made, even when <see cref="Activity.MaxRetries"/> allows more. Only exceptions thrown by the handler are retried.
+    /// </para>
+    /// <para>
+    /// The total run time is therefore bounded above by <c>attempts * TimeoutSeconds</c> plus the sum of retry delays,
+    /// where <c>attempts</c> is the number of attempts the retry policy allows. The bound is reached only when every
+    /// attempt fails with an exception close to the timeout. A single timeout ends the call immediately.
+    /// This method has no overall deadline; callers that need one must impose it themselves, for example with
+    /// <c>ExecuteAsync(...).WaitAsync(timeout)</c>.
+    /// </para>
+    /// <para>
+    /// The handler is not given a cancellation token. When an attempt times out, the call returns without
+    /// waiting for the handler, so the handler's work may keep running after the result is returned.
+    /// </para>
     /// <para>
     /// When a circuit breaker is configured, it sits outside the retry loop: an open circuit rejects the activity
     /// before any attempt is made, and the whole retry sequence counts as one outcome (a final failure or timeout
@@ -195,6 +206,7 @@ public class ActivityService
                     }
                     catch (OperationCanceledException)
                     {
+                        // Timeouts are terminal: the attempt's window is spent, so the call returns without retrying.
                         result.SetTimeout();
                         return result;
                     }

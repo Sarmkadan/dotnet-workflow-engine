@@ -33,7 +33,11 @@ public class RetryPolicyConfig
     /// <summary>Gets or sets which exception types should trigger a retry.</summary>
     public List<string> RetryableExceptionTypes { get; set; } = new();
 
-    /// <summary>Gets or sets whether to retry on timeout.</summary>
+    /// <summary>
+    /// Gets or sets whether a timeout is considered retryable. This value is stored configuration only:
+    /// <see cref="Services.ActivityService"/> never retries a timed-out attempt, and
+    /// <see cref="ShouldRetry(int, string?)"/> does not inspect it.
+    /// </summary>
     public bool RetryOnTimeout { get; set; } = true;
 
     /// <summary>
