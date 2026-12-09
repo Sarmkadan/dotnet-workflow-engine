@@ -79,10 +79,14 @@ public class WorkflowInstanceRepository : IRepository<WorkflowInstance>
     /// </summary>
     /// <param name="entity">The workflow instance to persist, carrying the version it was loaded with.</param>
     /// <exception cref="ArgumentNullException">Thrown when <paramref name="entity"/> is null.</exception>
-    /// <exception cref="WorkflowException">Thrown when no instance with the given ID exists.</exception>
+    /// <exception cref="WorkflowInstanceNotFoundException">Thrown when no instance with the given ID exists.</exception>
     /// <exception cref="WorkflowConcurrencyException">
     /// Thrown when <paramref name="entity"/>'s <see cref="WorkflowInstance.Version"/> does not match the
     /// version currently stored, indicating the instance was modified by another process in between.
+    /// </exception>
+    /// <exception cref="WorkflowStatusTransitionException">
+    /// Thrown when the status differs from the stored status and the stored-to-new change is not allowed by
+    /// <see cref="WorkflowStatusMachine"/>. This includes any change out of a terminal state (Archived, Cancelled).
     /// </exception>
     public Task UpdateAsync(WorkflowInstance entity)
     {
@@ -91,10 +95,15 @@ public class WorkflowInstanceRepository : IRepository<WorkflowInstance>
         lock (_syncRoot)
         {
             if (!_instances.TryGetValue(entity.Id, out var existing))
-                throw new WorkflowException($"Instance '{entity.Id}' not found", "INSTANCE_NOT_FOUND");
+                throw new WorkflowInstanceNotFoundException(entity.Id);
 
             if (existing.Version != entity.Version)
                 throw new WorkflowConcurrencyException(entity.Id, entity.Version, existing.Version);
+
+            // Status is a plain settable property, so a caller could bypass TransitionTo. Enforce the
+            // state machine against the stored status here as well. Re-saving an unchanged status is allowed.
+            if (entity.Status != existing.Status && !WorkflowStatusMachine.IsValidTransition(existing.Status, entity.Status))
+                throw new WorkflowStatusTransitionException(existing.Status, entity.Status, entity.Id);
 
             // Compare succeeded: increment version and store an independent clone of the new
             // state so the caller's own reference can no longer mutate persisted data directly.
@@ -154,7 +163,11 @@ public class WorkflowInstanceRepository : IRepository<WorkflowInstance>
     public Task<bool> ExistsAsync(string id)
     {
         ArgumentException.ThrowIfNullOrEmpty(id);
-        return Task.FromResult(_instances.ContainsKey(id));
+
+        lock (_syncRoot)
+        {
+            return Task.FromResult(_instances.ContainsKey(id));
+        }
     }
 
     /// <summary>
@@ -162,7 +175,10 @@ public class WorkflowInstanceRepository : IRepository<WorkflowInstance>
     /// </summary>
     public Task<int> CountAsync()
     {
-        return Task.FromResult(_instances.Count);
+        lock (_syncRoot)
+        {
+            return Task.FromResult(_instances.Count);
+        }
     }
 
     /// <summary>
@@ -269,12 +285,15 @@ public class WorkflowInstanceRepository : IRepository<WorkflowInstance>
     /// </summary>
     public Task<(int Total, int Active, int Completed, int Failed)> GetStatisticsAsync()
     {
-        var total = _instances.Count;
-        var active = _instances.Values.Count(i => i.IsActive());
-        var completed = _instances.Values.Count(i => i.Status == WorkflowStatus.Archived && string.IsNullOrEmpty(i.ErrorMessage));
-        var failed = _instances.Values.Count(i => !string.IsNullOrEmpty(i.ErrorMessage));
+        lock (_syncRoot)
+        {
+            var total = _instances.Count;
+            var active = _instances.Values.Count(i => i.IsActive());
+            var completed = _instances.Values.Count(i => i.Status == WorkflowStatus.Archived && string.IsNullOrEmpty(i.ErrorMessage));
+            var failed = _instances.Values.Count(i => !string.IsNullOrEmpty(i.ErrorMessage));
 
-        return Task.FromResult((total, active, completed, failed));
+            return Task.FromResult((total, active, completed, failed));
+        }
     }
 
     /// <summary>
@@ -350,7 +369,11 @@ public class WorkflowInstanceRepository : IRepository<WorkflowInstance>
     /// </summary>
     public Task ClearAsync()
     {
-        _instances.Clear();
+        lock (_syncRoot)
+        {
+            _instances.Clear();
+        }
+
         return Task.CompletedTask;
     }
 }
