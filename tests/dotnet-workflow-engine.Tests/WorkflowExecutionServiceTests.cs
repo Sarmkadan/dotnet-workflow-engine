@@ -331,4 +331,90 @@ public class WorkflowExecutionServiceTests
         instance.Status.Should().Be(WorkflowStatus.Cancelled);
         instance.ExecutedActivities.Should().BeEmpty();
     }
+
+    /// <summary>
+    /// Stress test: a Fork with 8 concurrent branches, each setting 50 distinct variables, is run 20 times.
+    /// No run may throw, and every variable must be present on the instance at the end.
+    /// </summary>
+    /// <returns>A task that represents the asynchronous test.</returns>
+    [Fact]
+    public async Task ForkBranches_ShouldKeepAllVariables_WhenRunConcurrently()
+    {
+        // Arrange
+        const int branchCount = 8;
+        const int variablesPerBranch = 50;
+        const int runCount = 20;
+
+        var activityService = new ActivityService(new RetryPolicyService());
+        activityService.RegisterHandler("fork-branch", new VariableWritingHandler(variablesPerBranch));
+        var executionService = new WorkflowExecutionService(_definitionService, _auditService, activityService);
+
+        var branches = Enumerable.Range(0, branchCount)
+            .Select(i => new Activity { Id = $"branch-{i}", Name = $"Branch {i}", Type = "Task", HandlerType = "fork-branch" })
+            .ToList();
+        var workflow = new Workflow
+        {
+            Id = "fork-stress",
+            Name = "Fork stress workflow",
+            Status = WorkflowStatus.Active,
+            StartActivityId = "start",
+            Activities = new List<Activity>
+            {
+                new() { Id = "start", Name = "Start", Type = "Event" },
+                new() { Id = "fork", Name = "Fork", Type = "ParallelGateway", ExecutionMode = ExecutionMode.Fork }
+            }.Concat(branches).ToList(),
+            Transitions = new List<Transition> { new() { Id = "t-start", FromActivityId = "start", ToActivityId = "fork" } }
+                .Concat(branches.Select(b => new Transition { Id = $"t-{b.Id}", FromActivityId = "fork", ToActivityId = b.Id }))
+                .ToList()
+        };
+        _definitionService.AddWorkflow(workflow);
+
+        // Act
+        var instances = new List<WorkflowInstance>();
+        for (var run = 0; run < runCount; run++)
+        {
+            var instance = executionService.CreateInstance(workflow.Id);
+            await executionService.StartAsync(instance.Id);
+            instances.Add(instance);
+        }
+
+        // Assert
+        foreach (var instance in instances)
+        {
+            instance.ErrorMessage.Should().BeNull();
+            instance.Status.Should().NotBe(WorkflowStatus.Suspended);
+            for (var b = 0; b < branchCount; b++)
+            {
+                for (var v = 0; v < variablesPerBranch; v++)
+                {
+                    instance.GetContextVariable($"branch-{b}.var{v}").Should().Be(v);
+                }
+            }
+            instance.Context.Count.Should().Be(branchCount * variablesPerBranch);
+        }
+    }
+
+    /// <summary>
+    /// Handler that yields before writing so that parallel Fork branches interleave on the instance context.
+    /// Each invocation sets <c>{activityId}.var{n}</c> for n in [0, count).
+    /// </summary>
+    private sealed class VariableWritingHandler : ActivityService.IActivityHandler
+    {
+        private readonly int _count;
+
+        public VariableWritingHandler(int count)
+        {
+            _count = count;
+        }
+
+        public async Task<Dictionary<string, object?>> ExecuteAsync(Activity activity, DotNetWorkflowEngine.Models.ExecutionContext context)
+        {
+            await Task.Yield();
+            for (var v = 0; v < _count; v++)
+            {
+                context.SetVariable($"{activity.Id}.var{v}", v);
+            }
+            return new Dictionary<string, object?>();
+        }
+    }
 }

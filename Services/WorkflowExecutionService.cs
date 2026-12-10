@@ -253,7 +253,7 @@ public class WorkflowExecutionService : IWorkflowInstanceQuery
 
             // Seed the activity's execution context with the instance's current variables so
             // handlers and condition expressions see state produced by previously executed activities.
-            foreach (var kvp in instance.Context)
+            foreach (var kvp in instance.GetContextSnapshot())
                 context.SetVariable(kvp.Key, kvp.Value);
 
             foreach (var param in activity.InputParameters)
@@ -677,7 +677,7 @@ public class WorkflowExecutionService : IWorkflowInstanceQuery
             return new List<Activity>();
 
         var evalContext = new ExecutionContext { WorkflowInstanceId = instance.Id };
-        foreach (var kvp in instance.Context)
+        foreach (var kvp in instance.GetContextSnapshot())
             evalContext.SetVariable(kvp.Key, kvp.Value);
 
         var conditionals = outgoing.Where(t => !t.IsDefault && t.ConditionExpression != null).ToList();

@@ -79,6 +79,9 @@ public class WorkflowInstance
     /// <summary>Gets or sets the ID of the user who initiated this instance.</summary>
     public string? InitiatedBy { get; set; }
 
+    // Guards Context and ExecutedActivities: the branches of a Fork gateway run concurrently and both mutate them.
+    private readonly object _stateLock = new();
+
     /// <summary>
     /// Initializes a new instance of the <see cref="WorkflowInstance"/> class.
     /// </summary>
@@ -136,7 +139,8 @@ public class WorkflowInstance
     public void SetContextVariable(string key, object? value)
     {
         ArgumentException.ThrowIfNullOrEmpty(key);
-        Context[key] = value;
+        lock (_stateLock)
+            Context[key] = value;
     }
 
     /// <summary>
@@ -145,8 +149,23 @@ public class WorkflowInstance
     public object? GetContextVariable(string key)
     {
         ArgumentException.ThrowIfNullOrEmpty(key);
-        Context.TryGetValue(key, out var value);
-        return value;
+        lock (_stateLock)
+        {
+            Context.TryGetValue(key, out var value);
+            return value;
+        }
+    }
+
+    /// <summary>
+    /// Returns a shallow copy of <see cref="Context"/> taken under the instance's lock, so it can be enumerated
+    /// while other threads (for example, parallel Fork branches) are writing variables. The copy does not
+    /// reflect later changes, and the stored values themselves are not cloned.
+    /// </summary>
+    /// <returns>A new dictionary containing the context variables at the time of the call.</returns>
+    public Dictionary<string, object?> GetContextSnapshot()
+    {
+        lock (_stateLock)
+            return new Dictionary<string, object?>(Context);
     }
 
     /// <summary>
@@ -154,7 +173,8 @@ public class WorkflowInstance
     /// </summary>
     public bool HasActivityBeenExecuted(string activityId)
     {
-        return ExecutedActivities.Contains(activityId);
+        lock (_stateLock)
+            return ExecutedActivities.Contains(activityId);
     }
 
     /// <summary>
@@ -162,8 +182,11 @@ public class WorkflowInstance
     /// </summary>
     public void RecordActivityExecution(string activityId)
     {
-        if (!ExecutedActivities.Contains(activityId))
-            ExecutedActivities.Add(activityId);
+        lock (_stateLock)
+        {
+            if (!ExecutedActivities.Contains(activityId))
+                ExecutedActivities.Add(activityId);
+        }
     }
 
     /// <summary>
@@ -216,26 +239,32 @@ public class WorkflowInstance
     /// compare-and-swap - mutating a clone in place never bypasses the concurrency check.
     /// </summary>
     /// <returns>A new <see cref="WorkflowInstance"/> with the same field values as this one.</returns>
-    public WorkflowInstance Clone() => new()
+    public WorkflowInstance Clone()
     {
-        Id = Id,
-        Version = Version,
-        DefinitionVersion = DefinitionVersion,
-        WorkflowId = WorkflowId,
-        Status = Status,
-        CurrentActivityId = CurrentActivityId,
-        ExecutedActivities = new List<string>(ExecutedActivities),
-        ActiveActivities = new List<string>(ActiveActivities),
-        Context = new Dictionary<string, object?>(Context),
-        CreatedAt = CreatedAt,
-        StartedAt = StartedAt,
-        CompletedAt = CompletedAt,
-        ExecutionTimeMs = ExecutionTimeMs,
-        ErrorMessage = ErrorMessage,
-        CorrelationId = CorrelationId,
-        Metadata = new Dictionary<string, object?>(Metadata),
-        InitiatedBy = InitiatedBy
-    };
+        lock (_stateLock)
+        {
+            return new()
+            {
+                Id = Id,
+                Version = Version,
+                DefinitionVersion = DefinitionVersion,
+                WorkflowId = WorkflowId,
+                Status = Status,
+                CurrentActivityId = CurrentActivityId,
+                ExecutedActivities = new List<string>(ExecutedActivities),
+                ActiveActivities = new List<string>(ActiveActivities),
+                Context = new Dictionary<string, object?>(Context),
+                CreatedAt = CreatedAt,
+                StartedAt = StartedAt,
+                CompletedAt = CompletedAt,
+                ExecutionTimeMs = ExecutionTimeMs,
+                ErrorMessage = ErrorMessage,
+                CorrelationId = CorrelationId,
+                Metadata = new Dictionary<string, object?>(Metadata),
+                InitiatedBy = InitiatedBy
+            };
+        }
+    }
 
     /// <summary>
     /// Returns a string summarizing this instance's id, status and current activity.
