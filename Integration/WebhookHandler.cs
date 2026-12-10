@@ -134,9 +134,11 @@ public class WebhookHandler : IWebhookHandler
     private const string ErrorCodeWebhookEventsRequired = "WEBHOOK_EVENTS_REQUIRED";
     private const string ErrorCodeEventTypeRequired = "EVENT_TYPE_REQUIRED";
     private const string ErrorCodeWebhookDeliveryFailed = "WEBHOOK_DELIVERY_FAILED";
+    private const string ErrorCodeWebhookHeaderInvalid = "WEBHOOK_HEADER_INVALID";
 
     private const int MaxDeliveryAttempts = 3;
     private const int BaseRetryDelayMs = 1000;
+    private const int DefaultMaxDeliveryHistoryPerWebhook = 1000;
 
     private const string JsonContentType = "application/json";
     private const string SignatureHeaderName = "X-Webhook-Signature";
@@ -148,8 +150,28 @@ public class WebhookHandler : IWebhookHandler
 
     private readonly HttpClient _httpClient;
     private readonly ILogger<WebhookHandler> _logger;
+    private readonly object _syncRoot = new();
     private readonly List<WebhookRegistration> _registrations = new();
-    private readonly List<WebhookDelivery> _deliveryHistory = new();
+    private readonly Dictionary<string, Queue<WebhookDelivery>> _deliveryHistory = new();
+    private int _maxDeliveryHistoryPerWebhook = DefaultMaxDeliveryHistoryPerWebhook;
+
+    /// <summary>
+    /// Gets or sets the maximum number of delivery records kept for each webhook. When the limit is exceeded,
+    /// the oldest records for that webhook are discarded. Must be at least 1; defaults to 1000.
+    /// </summary>
+    /// <exception cref="ArgumentOutOfRangeException">Thrown when the value is less than 1.</exception>
+    public int MaxDeliveryHistoryPerWebhook
+    {
+        get => _maxDeliveryHistoryPerWebhook;
+        set
+        {
+            ArgumentOutOfRangeException.ThrowIfLessThan(value, 1);
+            lock (_syncRoot)
+            {
+                _maxDeliveryHistoryPerWebhook = value;
+            }
+        }
+    }
 
     /// <summary>
     /// Initializes a new instance of the <see cref="WebhookHandler"/> class.
@@ -183,7 +205,10 @@ public class WebhookHandler : IWebhookHandler
         registration.CreatedAt = DateTime.UtcNow;
         registration.Active = true;
 
-        _registrations.Add(registration);
+        lock (_syncRoot)
+        {
+            _registrations.Add(registration);
+        }
 
         _logger.LogInformation(
             "Registered webhook {WebhookId} for events: {Events}",
@@ -203,11 +228,14 @@ public class WebhookHandler : IWebhookHandler
         if (string.IsNullOrEmpty(webhookId))
             throw new ArgumentException("Webhook ID cannot be empty", nameof(webhookId));
 
-        var registration = _registrations.FirstOrDefault(w => w.Id == webhookId);
-        if (registration != null)
+        lock (_syncRoot)
         {
-            _registrations.Remove(registration);
-            _logger.LogInformation("Unregistered webhook {WebhookId}", webhookId);
+            var registration = _registrations.FirstOrDefault(w => w.Id == webhookId);
+            if (registration != null)
+            {
+                _registrations.Remove(registration);
+                _logger.LogInformation("Unregistered webhook {WebhookId}", webhookId);
+            }
         }
 
         await Task.CompletedTask;
@@ -225,9 +253,13 @@ public class WebhookHandler : IWebhookHandler
         if (string.IsNullOrEmpty(workflowEvent.EventType))
             throw new ConfigurationException("Event type is required", ErrorCodeEventTypeRequired);
 
-        var matchingWebhooks = _registrations
-            .Where(w => w.Active && w.Events.Contains(workflowEvent.EventType))
-            .ToList();
+        List<WebhookRegistration> matchingWebhooks;
+        lock (_syncRoot)
+        {
+            matchingWebhooks = _registrations
+                .Where(w => w.Active && w.Events.Contains(workflowEvent.EventType))
+                .ToList();
+        }
 
         _logger.LogInformation(
             "Firing webhook event {EventType} to {WebhookCount} registered endpoints",
@@ -256,13 +288,40 @@ public class WebhookHandler : IWebhookHandler
         if (limit <= 0)
             throw new ArgumentException("Limit must be positive", nameof(limit));
 
-        var history = _deliveryHistory
-            .Where(d => d.WebhookId == webhookId)
-            .OrderByDescending(d => d.AttemptedAt)
-            .Take(limit)
-            .ToList();
+        List<WebhookDelivery> history;
+        lock (_syncRoot)
+        {
+            history = _deliveryHistory.TryGetValue(webhookId, out var deliveries)
+                ? deliveries
+                    .OrderByDescending(d => d.AttemptedAt)
+                    .Take(limit)
+                    .ToList()
+                : new List<WebhookDelivery>();
+        }
 
         return await Task.FromResult(history.AsEnumerable());
+    }
+
+    /// <summary>
+    /// Appends a delivery record to the webhook's history, discarding the oldest records beyond the configured limit.
+    /// </summary>
+    private void RecordDelivery(string? webhookId, WebhookDelivery delivery)
+    {
+        var key = webhookId ?? string.Empty;
+
+        lock (_syncRoot)
+        {
+            if (!_deliveryHistory.TryGetValue(key, out var deliveries))
+            {
+                deliveries = new Queue<WebhookDelivery>();
+                _deliveryHistory[key] = deliveries;
+            }
+
+            deliveries.Enqueue(delivery);
+
+            while (deliveries.Count > _maxDeliveryHistoryPerWebhook)
+                deliveries.Dequeue();
+        }
     }
 
     /// <summary>
@@ -282,23 +341,29 @@ public class WebhookHandler : IWebhookHandler
             try
             {
                 var payload = SerializationHelper.ToJson(workflowEvent);
-                var content = new StringContent(payload, System.Text.Encoding.UTF8, JsonContentType);
+                using var request = new HttpRequestMessage(HttpMethod.Post, webhook.Url)
+                {
+                    Content = new StringContent(payload, System.Text.Encoding.UTF8, JsonContentType)
+                };
 
-                // Add custom headers if provided
+                // Add custom headers if provided. Request headers such as Authorization belong on the request, not the content.
                 if (webhook.CustomHeaders != null)
                 {
                     foreach (var header in webhook.CustomHeaders)
-                        content.Headers.Add(header.Key, header.Value);
+                    {
+                        if (!request.Headers.TryAddWithoutValidation(header.Key, header.Value))
+                            throw new ConfigurationException("Webhook custom header could not be added", ErrorCodeWebhookHeaderInvalid);
+                    }
                 }
 
                 // Add signature if secret is configured
                 if (!string.IsNullOrEmpty(webhook.Secret))
                 {
                     var signature = GenerateSignature(payload, webhook.Secret);
-                    content.Headers.Add(SignatureHeaderName, signature);
+                    request.Headers.TryAddWithoutValidation(SignatureHeaderName, signature);
                 }
 
-                var response = await _httpClient.PostAsync(webhook.Url, content);
+                using var response = await _httpClient.SendAsync(request);
 
                 var delivery = new WebhookDelivery
                 {
@@ -311,7 +376,7 @@ public class WebhookHandler : IWebhookHandler
                     AttemptNumber = attempt
                 };
 
-                _deliveryHistory.Add(delivery);
+                RecordDelivery(webhook.Id, delivery);
 
                 if (response.IsSuccessStatusCode)
                 {
@@ -361,7 +426,7 @@ public class WebhookHandler : IWebhookHandler
                     AttemptNumber = attempt
                 };
 
-                _deliveryHistory.Add(delivery);
+                RecordDelivery(webhook.Id, delivery);
 
                 if (attempt < MaxDeliveryAttempts)
                 {
@@ -384,7 +449,7 @@ public class WebhookHandler : IWebhookHandler
                     AttemptNumber = attempt
                 };
 
-                _deliveryHistory.Add(delivery);
+                RecordDelivery(webhook.Id, delivery);
 
                 if (attempt < MaxDeliveryAttempts)
                 {
@@ -394,7 +459,8 @@ public class WebhookHandler : IWebhookHandler
             }
             catch (Exception ex)
             {
-                _logger.LogError(ex, "Webhook {WebhookId} delivery unexpected exception (attempt {Attempt})", webhook.Id, attempt);
+                // Non-transient failure (invalid configuration, serialization, malformed URL): retrying will not help.
+                _logger.LogError(ex, "Webhook {WebhookId} delivery unexpected exception (attempt {Attempt}); not retrying", webhook.Id, attempt);
 
                 var delivery = new WebhookDelivery
                 {
@@ -407,13 +473,8 @@ public class WebhookHandler : IWebhookHandler
                     AttemptNumber = attempt
                 };
 
-                _deliveryHistory.Add(delivery);
-
-                if (attempt < MaxDeliveryAttempts)
-                {
-                    var delay = BaseRetryDelayMs * (int)Math.Pow(2, attempt - 1);
-                    await Task.Delay(delay);
-                }
+                RecordDelivery(webhook.Id, delivery);
+                return;
             }
         }
 
