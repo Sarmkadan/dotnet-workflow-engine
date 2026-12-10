@@ -4,6 +4,7 @@
 // =============================================================================
 
 using System;
+using System.Buffers.Binary;
 using System.Collections.Generic;
 using System.Linq;
 using System.Net;
@@ -87,11 +88,15 @@ public class RateLimitingMiddleware
     /// </summary>
     private bool IsTrustedProxy(IPAddress ipAddress)
     {
+        // Treat IPv4-mapped IPv6 (::ffff:a.b.c.d) as the IPv4 address it represents
+        if (ipAddress.IsIPv4MappedToIPv6)
+            ipAddress = ipAddress.MapToIPv4();
+
         if (ipAddress.AddressFamily == System.Net.Sockets.AddressFamily.InterNetworkV6)
         {
-            // For IPv6, check if it's in any of our ranges
+            // For IPv6, check if it's in any of our ranges (high 64 bits, network byte order)
             var bytes = ipAddress.GetAddressBytes();
-            var longValue = BitConverter.ToUInt64(bytes, 0);
+            var longValue = BinaryPrimitives.ReadUInt64BigEndian(bytes);
             return _trustedProxies.Contains(ipAddress) ||
                    (longValue >= Ipv6LinkLocalRangeStart && longValue <= Ipv6LinkLocalRangeEnd); // link-local check
         }
@@ -112,55 +117,42 @@ public class RateLimitingMiddleware
     }
 
     /// <summary>
-    /// Extracts the real client IP address from X-Forwarded-For header with trusted proxy validation.
-    /// Only trusts X-Forwarded-For when the immediate upstream (right-most IP) is a trusted proxy.
-    /// This prevents IP spoofing attacks where an attacker sets X-Forwarded-For to reset rate limits.
+    /// Resolves the client IP address. X-Forwarded-For is only read when the direct connection
+    /// comes from a trusted proxy; otherwise the connection address is returned. The header is
+    /// walked from right to left, skipping trusted proxies, and the first untrusted address is
+    /// the client. This prevents spoofing, where a client sets X-Forwarded-For to reset its limit.
     /// </summary>
     private IPAddress? GetRealClientIpAddress(HttpContext context)
     {
-        // Fallback: manually parse X-Forwarded-For with trusted proxy validation
-        if (context.Request.Headers.TryGetValue(ForwardedForHeaderName, out var xForwardedFor))
+        var remoteIp = context.Connection.RemoteIpAddress;
+
+        // Only a trusted connection may supply forwarded addresses
+        if (remoteIp == null || !IsTrustedProxy(remoteIp))
+            return remoteIp;
+
+        if (!context.Request.Headers.TryGetValue(ForwardedForHeaderName, out var xForwardedFor))
+            return remoteIp;
+
+        var forwardedIps = xForwardedFor.ToString().Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
+
+        // The right-most entry was added by the nearest hop; walk left past trusted proxies
+        IPAddress? leftmost = null;
+        for (var i = forwardedIps.Length - 1; i >= 0; i--)
         {
-            var forwardedIps = xForwardedFor.ToString().Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
-            if (forwardedIps.Length > 0)
+            if (!IPAddress.TryParse(forwardedIps[i], out var hop))
             {
-                // The left-most IP is the original client IP (closest to the actual client)
-                // The right-most IP is the immediate upstream connection
-                // We only trust the client IP if the immediate upstream is a trusted proxy
-                if (IPAddress.TryParse(forwardedIps[0], out var clientIp))
-                {
-                    // Check if the immediate upstream (right-most) is trusted
-                    if (forwardedIps.Length >= 2)
-                    {
-                        if (IPAddress.TryParse(forwardedIps[^1], out var upstreamIp) && IsTrustedProxy(upstreamIp))
-                        {
-                            // Upstream is trusted, so we can trust the forwarded client IP
-                            return clientIp;
-                        }
-                        else
-                        {
-                            // Upstream is not trusted, ignore X-Forwarded-For to prevent spoofing
-                            _logger.LogWarning("Ignoring untrusted X-Forwarded-For header from untrusted upstream {UpstreamIp}", upstreamIp?.ToString() ?? "unknown");
-                        }
-                    }
-                    else
-                    {
-                        // Single IP in X-Forwarded-For - could be from a trusted proxy or direct client
-                        // If it's from a trusted proxy range, it's likely the proxy itself, not the client
-                        if (!IsTrustedProxy(clientIp))
-                        {
-                            // Not from a trusted proxy, could be the real client IP
-                            // This handles cases where a single trusted proxy adds X-Forwarded-For
-                            return clientIp;
-                        }
-                        // Otherwise it's a trusted proxy IP itself, not the real client
-                    }
-                }
+                // An unparseable hop means the chain cannot be trusted beyond this point
+                _logger.LogWarning("Ignoring malformed X-Forwarded-For header from trusted proxy {RemoteIp}", remoteIp);
+                return remoteIp;
             }
+
+            leftmost = hop;
+            if (!IsTrustedProxy(hop))
+                return hop;
         }
 
-        // No forwarded headers or invalid format - use the direct connection IP
-        return context.Connection.RemoteIpAddress;
+        // Every hop is a trusted proxy: the left-most entry is the original client
+        return leftmost ?? remoteIp;
     }
 
     /// <summary>

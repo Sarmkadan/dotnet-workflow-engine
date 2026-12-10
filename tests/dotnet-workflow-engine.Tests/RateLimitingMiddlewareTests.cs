@@ -597,6 +597,121 @@ public class RateLimitingMiddlewareTests
 
         _logger.LogInformation("Completed {TestName} with status {StatusCode}", nameof(InvokeAsync_MultipleClients_WithSameIpButDifferentApiKeys_AreTrackedIndependently), client2Context.Response.StatusCode);
     }
+
+    private static DefaultHttpContext CreateForwardedContext(string remoteIp, string? forwardedFor)
+    {
+        var context = new DefaultHttpContext();
+        context.Connection.RemoteIpAddress = IPAddress.Parse(remoteIp);
+        context.Request.Path = "/api/test";
+        if (forwardedFor != null)
+        {
+            context.Request.Headers["X-Forwarded-For"] = forwardedFor;
+        }
+
+        return context;
+    }
+
+    [Fact]
+    public async Task InvokeAsync_SpoofedSingleForwardedFor_FromUntrustedRemote_IsIgnored()
+    {
+        // Arrange - every request claims a fresh public client, but all come from one untrusted address
+        var nextMock = new Mock<RequestDelegate>();
+        var middleware = new RateLimitingMiddleware(nextMock.Object, _loggerMock.Object, _testConfig);
+
+        for (int i = 1; i <= 5; i++)
+        {
+            await middleware.InvokeAsync(CreateForwardedContext("203.0.113.10", $"198.51.100.{i}"));
+        }
+
+        // Act - a sixth request with yet another spoofed address must share the remote's bucket
+        var spoofed = CreateForwardedContext("203.0.113.10", "198.51.100.200");
+        await middleware.InvokeAsync(spoofed);
+
+        // Assert
+        spoofed.Response.StatusCode.Should().Be((int)HttpStatusCode.TooManyRequests);
+    }
+
+    [Fact]
+    public async Task InvokeAsync_SpoofedMultiHopForwardedFor_FromUntrustedRemote_IsIgnored()
+    {
+        // Arrange - a trusted-looking right-most hop must not make the left-most entry trusted
+        var nextMock = new Mock<RequestDelegate>();
+        var middleware = new RateLimitingMiddleware(nextMock.Object, _loggerMock.Object, _testConfig);
+
+        for (int i = 1; i <= 5; i++)
+        {
+            await middleware.InvokeAsync(CreateForwardedContext("203.0.113.10", $"198.51.100.{i}, 10.0.0.1"));
+        }
+
+        // Act
+        var spoofed = CreateForwardedContext("203.0.113.10", "198.51.100.200, 10.0.0.1");
+        await middleware.InvokeAsync(spoofed);
+
+        // Assert
+        spoofed.Response.StatusCode.Should().Be((int)HttpStatusCode.TooManyRequests);
+    }
+
+    [Fact]
+    public async Task InvokeAsync_ForwardedFor_ThroughPrivateProxy_IsHonoured()
+    {
+        // Arrange - exhaust the limit for the client reported by a 10.x proxy
+        var nextMock = new Mock<RequestDelegate>();
+        var middleware = new RateLimitingMiddleware(nextMock.Object, _loggerMock.Object, _testConfig);
+
+        for (int i = 0; i < 5; i++)
+        {
+            await middleware.InvokeAsync(CreateForwardedContext("10.0.0.5", "203.0.113.7"));
+        }
+
+        // Act - a different client behind the same proxy is still admitted
+        var otherClient = CreateForwardedContext("10.0.0.5", "203.0.113.8");
+        await middleware.InvokeAsync(otherClient);
+
+        // Assert
+        nextMock.Verify(n => n.Invoke(otherClient), Times.Once);
+        otherClient.Response.StatusCode.Should().Be(200);
+    }
+
+    [Fact]
+    public async Task InvokeAsync_ForwardedFor_FromLinkLocalIPv6Proxy_IsHonoured()
+    {
+        // Arrange - fe80::/10 is trusted, so the forwarded client gets its own bucket
+        var nextMock = new Mock<RequestDelegate>();
+        var middleware = new RateLimitingMiddleware(nextMock.Object, _loggerMock.Object, _testConfig);
+
+        for (int i = 0; i < 5; i++)
+        {
+            await middleware.InvokeAsync(CreateForwardedContext("fe80::1", "203.0.113.7"));
+        }
+
+        // Act
+        var otherClient = CreateForwardedContext("fe80::1", "203.0.113.8");
+        await middleware.InvokeAsync(otherClient);
+
+        // Assert
+        nextMock.Verify(n => n.Invoke(otherClient), Times.Once);
+        otherClient.Response.StatusCode.Should().Be(200);
+    }
+
+    [Fact]
+    public async Task InvokeAsync_ForwardedFor_FromGlobalIPv6Address_IsIgnored()
+    {
+        // Arrange - 2001:db8::/32 is documentation space, not a trusted proxy range
+        var nextMock = new Mock<RequestDelegate>();
+        var middleware = new RateLimitingMiddleware(nextMock.Object, _loggerMock.Object, _testConfig);
+
+        for (int i = 1; i <= 5; i++)
+        {
+            await middleware.InvokeAsync(CreateForwardedContext("2001:db8::1", $"198.51.100.{i}"));
+        }
+
+        // Act
+        var spoofed = CreateForwardedContext("2001:db8::1", "198.51.100.200");
+        await middleware.InvokeAsync(spoofed);
+
+        // Assert
+        spoofed.Response.StatusCode.Should().Be((int)HttpStatusCode.TooManyRequests);
+    }
 }
 
 // Extension method to read response body as string
