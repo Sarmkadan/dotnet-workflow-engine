@@ -67,14 +67,18 @@ public class ExpressionEvaluator
     /// <param name="context">The execution context that supplies variable values.</param>
     /// <returns><see langword="true"/> when the expression holds; otherwise <see langword="false"/>.</returns>
     /// <exception cref="ArgumentNullException"><paramref name="context"/> is <see langword="null"/>.</exception>
-    /// <exception cref="ArgumentException">The expression is longer than 1024 characters.</exception>
+    /// <exception cref="ArgumentException">
+    /// The expression is longer than 1024 characters, matches no supported form (for example <c>foo</c> or
+    /// <c>${x} =~ 5</c>), or has an empty operand next to <c>&amp;&amp;</c> or <c>||</c>.
+    /// </exception>
     /// <exception cref="InvalidOperationException">A function call nests more than 20 levels deep.</exception>
     /// <remarks>
     /// <para>
     /// <b>Evaluation rules.</b> Literals <c>true</c>/<c>1</c> are <see langword="true"/> and <c>false</c>/<c>0</c>
-    /// are <see langword="false"/>. <c>&amp;&amp;</c> is checked before <c>||</c> and the expression is split on
-    /// the operator text, so <c>||</c> binds more tightly than <c>&amp;&amp;</c> and parentheses are not supported.
-    /// Operator text inside quoted strings is not protected. Comparisons are ordinal and case-sensitive for
+    /// are <see langword="false"/>. <c>||</c> is split first and <c>&amp;&amp;</c> second, so <c>&amp;&amp;</c>
+    /// binds more tightly, as in C#. Text inside double quotes or parentheses is not split. A fully parenthesised
+    /// expression is evaluated as its contents, and a leading <c>!</c> negates the rest of the expression, so
+    /// <c>!${x} == 5</c> means <c>!(${x} == 5)</c>. Comparisons are ordinal and case-sensitive for
     /// strings; numeric operators parse both sides as invariant-culture doubles.
     /// </para>
     /// <para>
@@ -84,8 +88,8 @@ public class ExpressionEvaluator
     /// </para>
     /// <para>
     /// <b>Unrecognized input.</b> An expression that matches no supported form, such as <c>foo</c> or <c>${a</c>,
-    /// evaluates to <see langword="true"/>. <see cref="ValidateExpression"/> reports these as errors, so
-    /// validate expressions at load time rather than relying on this result.
+    /// throws <see cref="ArgumentException"/> instead of guessing a result, so a typo in a transition condition
+    /// is reported rather than taking a branch. <see cref="ValidateExpression"/> does not detect these cases.
     /// </para>
     /// <para>
     /// <b>Side effects.</b> Each call to an allowlisted function stores its result in the context as
@@ -131,16 +135,34 @@ public class ExpressionEvaluator
         // Logical AND / OR must be evaluated before individual comparisons: a compound
         // expression like "${amount} > \"500\" && ${approved}" also contains ">" and would
         // otherwise be misparsed as a single numeric comparison across the whole string.
-        if (expression.Contains("&&"))
+        // OR is split first so that AND binds more tightly, as in C#. Every operand is evaluated,
+        // so a malformed operand throws even when an earlier operand already decides the result.
+        var orParts = SplitOutsideLiterals(expression, "||");
+        if (orParts.Count > 1)
         {
-            var parts = expression.Split(new[] { "&&" }, StringSplitOptions.None);
-            return parts.All(p => Evaluate(p.Trim(), context));
+            ThrowIfAnyOperandMissing(orParts, expression);
+            var orResults = orParts.Select(p => Evaluate(p.Trim(), context)).ToList();
+            return orResults.Any(r => r);
         }
 
-        if (expression.Contains("||"))
+        var andParts = SplitOutsideLiterals(expression, "&&");
+        if (andParts.Count > 1)
         {
-            var parts = expression.Split(new[] { "||" }, StringSplitOptions.None);
-            return parts.Any(p => Evaluate(p.Trim(), context));
+            ThrowIfAnyOperandMissing(andParts, expression);
+            var andResults = andParts.Select(p => Evaluate(p.Trim(), context)).ToList();
+            return andResults.All(r => r);
+        }
+
+        // Parenthesised grouping: "(${a} || ${b})"
+        if (IsWrappedInParentheses(expression))
+        {
+            return Evaluate(expression.Substring(1, expression.Length - 2).Trim(), context);
+        }
+
+        // Logical NOT applies to the rest of the expression, so "!${x} == 5" is "!(${x} == 5)"
+        if (expression.StartsWith("!"))
+        {
+            return !Evaluate(expression.Substring(1).Trim(), context);
         }
 
         // A single function call: len(), coalesce(), contains(), ...
@@ -186,19 +208,111 @@ public class ExpressionEvaluator
             return EvaluateNumericComparison(expression, context, "<", (a, b) => a < b);
         }
 
-        // Logical NOT: !expression
-        if (expression.StartsWith("!"))
-        {
-            return !Evaluate(expression.Substring(1).Trim(), context);
-        }
-
         // String contains operator: ${var} contains "text"
         if (expression.Contains(" contains "))
         {
             return EvaluateContains(expression, context);
         }
 
-        return true;
+        throw new ArgumentException($"Unrecognized condition expression: '{expression}'.", nameof(expression));
+    }
+
+    /// <summary>
+    /// Splits an expression on each occurrence of <paramref name="separator"/> that lies outside double-quoted
+    /// text and outside parentheses.
+    /// </summary>
+    /// <param name="expression">The expression to split.</param>
+    /// <param name="separator">The operator text to split on, such as <c>||</c>.</param>
+    /// <returns>The untrimmed parts. Contains one element when the separator does not occur at the top level.</returns>
+    private static List<string> SplitOutsideLiterals(string expression, string separator)
+    {
+        var parts = new List<string>();
+        var depth = 0;
+        var inQuotes = false;
+        var start = 0;
+
+        for (var i = 0; i < expression.Length; i++)
+        {
+            var c = expression[i];
+
+            if (c == '"')
+            {
+                inQuotes = !inQuotes;
+            }
+            else if (!inQuotes && c == '(')
+            {
+                depth++;
+            }
+            else if (!inQuotes && c == ')')
+            {
+                depth--;
+            }
+            else if (!inQuotes && depth == 0 && string.CompareOrdinal(expression, i, separator, 0, separator.Length) == 0)
+            {
+                parts.Add(expression.Substring(start, i - start));
+                i += separator.Length - 1;
+                start = i + 1;
+            }
+        }
+
+        parts.Add(expression.Substring(start));
+        return parts;
+    }
+
+    /// <summary>
+    /// Determines whether the first character is an opening parenthesis that closes at the last character.
+    /// </summary>
+    /// <param name="expression">The trimmed expression to check.</param>
+    /// <returns><see langword="true"/> when the whole expression is one parenthesised group.</returns>
+    private static bool IsWrappedInParentheses(string expression)
+    {
+        if (expression.Length < 2 || expression[0] != '(' || expression[^1] != ')')
+        {
+            return false;
+        }
+
+        var depth = 0;
+        var inQuotes = false;
+
+        for (var i = 0; i < expression.Length; i++)
+        {
+            var c = expression[i];
+
+            if (c == '"')
+            {
+                inQuotes = !inQuotes;
+            }
+            else if (!inQuotes && c == '(')
+            {
+                depth++;
+            }
+            else if (!inQuotes && c == ')')
+            {
+                depth--;
+
+                // The opening parenthesis closed before the end, e.g. "(${a}) && (${b})"
+                if (depth == 0 && i < expression.Length - 1)
+                {
+                    return false;
+                }
+            }
+        }
+
+        return depth == 0;
+    }
+
+    /// <summary>
+    /// Throws when an operand of a <c>&amp;&amp;</c> or <c>||</c> split is empty, such as the trailing part of <c>${a} &amp;&amp;</c>.
+    /// </summary>
+    /// <param name="parts">The operands produced by the split.</param>
+    /// <param name="expression">The full expression, used in the error message.</param>
+    /// <exception cref="ArgumentException">An operand is empty or whitespace.</exception>
+    private static void ThrowIfAnyOperandMissing(List<string> parts, string expression)
+    {
+        if (parts.Any(string.IsNullOrWhiteSpace))
+        {
+            throw new ArgumentException($"Missing operand in condition expression: '{expression}'.", nameof(expression));
+        }
     }
 
     /// <summary>

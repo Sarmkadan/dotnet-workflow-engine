@@ -668,7 +668,8 @@ public class WorkflowExecutionService : IWorkflowInstanceQuery
     /// honouring each outgoing transition's <c>ConditionExpression</c> against the instance's
     /// context variables. Conditional transitions are only followed when their expression
     /// evaluates to true; unconditional transitions are always followed; a default transition
-    /// (<see cref="Transition.IsDefault"/>) is only used when nothing else matched.
+    /// (<see cref="Transition.IsDefault"/>) is only used when nothing else matched. A condition that
+    /// <see cref="Utilities.ExpressionEvaluator"/> cannot parse makes this method throw <see cref="ArgumentException"/>.
     /// </summary>
     private static List<Activity> ResolveNextActivities(Workflow workflow, string activityId, WorkflowInstance instance)
     {

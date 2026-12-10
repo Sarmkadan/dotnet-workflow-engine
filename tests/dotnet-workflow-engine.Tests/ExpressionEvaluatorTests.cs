@@ -942,4 +942,137 @@ public void Evaluate_InvalidNumericStrings_InComparisons_ReturnsFalse()
     ExpressionEvaluator.Evaluate("${notNumber} == \"abc123\"", context).Should().BeTrue();
     ExpressionEvaluator.Evaluate("${notNumber} == \"123\"", context).Should().BeFalse();
 }
+
+/// <summary>
+/// Verifies that <see cref="ExpressionEvaluator.Evaluate"/> binds <c>&amp;&amp;</c> more tightly than <c>||</c>.
+/// </summary>
+[Fact]
+public void Evaluate_AndBindsTighterThanOr_MatchesCSharpPrecedence()
+{
+    var context = CreateContext(new Dictionary<string, object?>
+    {
+        { "a", true },
+        { "b", false },
+        { "c", false }
+    });
+
+    // a || (b && c) is true; (a || b) && c would be false
+    ExpressionEvaluator.Evaluate("${a} || ${b} && ${c}", context).Should().BeTrue();
+    ExpressionEvaluator.Evaluate("${b} && ${c} || ${a}", context).Should().BeTrue();
+    ExpressionEvaluator.Evaluate("${b} || ${c} && ${a}", context).Should().BeFalse();
+}
+
+/// <summary>
+/// Verifies that <see cref="ExpressionEvaluator.Evaluate"/> does not split on <c>&amp;&amp;</c> or <c>||</c> inside double-quoted literals.
+/// </summary>
+[Fact]
+public void Evaluate_OperatorTextInsideQuotes_IsNotSplit()
+{
+    var context = CreateContext(new Dictionary<string, object?>
+    {
+        { "name", "R&&D" },
+        { "team", "A||B" },
+        { "flag", false }
+    });
+
+    ExpressionEvaluator.Evaluate("${name} == \"R&&D\"", context).Should().BeTrue();
+    ExpressionEvaluator.Evaluate("${team} == \"A||B\"", context).Should().BeTrue();
+    ExpressionEvaluator.Evaluate("${name} == \"R&&D\" && ${team} == \"A||B\"", context).Should().BeTrue();
+    ExpressionEvaluator.Evaluate("${flag} || ${name} == \"R&&D\"", context).Should().BeTrue();
+    ExpressionEvaluator.Evaluate("${name} == \"R&&D\" && ${flag}", context).Should().BeFalse();
+}
+
+/// <summary>
+/// Verifies that a leading <c>!</c> negates the whole comparison that follows it.
+/// </summary>
+[Fact]
+public void Evaluate_NotBeforeComparison_NegatesComparison()
+{
+    var context = CreateContext(new Dictionary<string, object?>
+    {
+        { "x", "3" }
+    });
+
+    ExpressionEvaluator.Evaluate("!${x} == 5", context).Should().BeTrue();
+    ExpressionEvaluator.Evaluate("!${x} == 3", context).Should().BeFalse();
+}
+
+/// <summary>
+/// Verifies that <see cref="ExpressionEvaluator.Evaluate"/> throws for expressions that match no supported form,
+/// instead of returning <c>true</c>.
+/// </summary>
+[Theory]
+[InlineData("${x} =~ 5")]
+[InlineData("foo")]
+[InlineData("${a")]
+[InlineData("\"quoted\"")]
+public void Evaluate_UnrecognizedExpression_Throws(string expression)
+{
+    var context = CreateContext(new Dictionary<string, object?>
+    {
+        { "x", 5 }
+    });
+
+    Action act = () => ExpressionEvaluator.Evaluate(expression, context);
+
+    act.Should().Throw<ArgumentException>();
+}
+
+/// <summary>
+/// Verifies that an unrecognized operand throws even when an earlier operand already decides the result.
+/// </summary>
+[Fact]
+public void Evaluate_UnrecognizedOperand_ThrowsEvenWhenShortCircuitWouldDecide()
+{
+    var context = CreateContext(new Dictionary<string, object?>
+    {
+        { "flag", true }
+    });
+
+    Action orAct = () => ExpressionEvaluator.Evaluate("${flag} || ${x} =~ 5", context);
+    Action andAct = () => ExpressionEvaluator.Evaluate("!${flag} && ${x} =~ 5", context);
+
+    orAct.Should().Throw<ArgumentException>();
+    andAct.Should().Throw<ArgumentException>();
+}
+
+/// <summary>
+/// Verifies that an empty operand next to <c>&amp;&amp;</c> or <c>||</c> throws.
+/// </summary>
+[Theory]
+[InlineData("${flag} &&")]
+[InlineData("|| ${flag}")]
+public void Evaluate_EmptyOperand_Throws(string expression)
+{
+    var context = CreateContext(new Dictionary<string, object?>
+    {
+        { "flag", true }
+    });
+
+    Action act = () => ExpressionEvaluator.Evaluate(expression, context);
+
+    act.Should().Throw<ArgumentException>();
+}
+
+/// <summary>
+/// Verifies that parentheses group operands and that unbalanced parentheses throw.
+/// </summary>
+[Fact]
+public void Evaluate_ParenthesisedGroups_AreEvaluatedAsUnits()
+{
+    var context = CreateContext(new Dictionary<string, object?>
+    {
+        { "a", true },
+        { "b", false },
+        { "c", true }
+    });
+
+    ExpressionEvaluator.Evaluate("(${a} || ${b}) && ${c}", context).Should().BeTrue();
+    ExpressionEvaluator.Evaluate("(${b} || ${b}) && ${c}", context).Should().BeFalse();
+    ExpressionEvaluator.Evaluate("(${a}) && (${b})", context).Should().BeFalse();
+
+    Action act = () => ExpressionEvaluator.Evaluate("(${a} && ${c}", context);
+
+    act.Should().Throw<ArgumentException>();
+}
 }

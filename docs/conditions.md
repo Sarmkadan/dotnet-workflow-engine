@@ -55,26 +55,28 @@ A variable's value is whatever is stored in `ExecutionContext.Variables` under t
 | `\|\|` | Logical OR | Expressions | At least one part must be `true`. |
 | `!` | Logical NOT | Expression | Prefix. `!${x}` negates the truthiness of `${x}`. |
 
-Operators are recognized in this order: `&&`, `||`, a single function call, a single variable reference, `==`, `!=`, `>=`, `<=`, `>`, `<`, `!` prefix, `contains`. The first form that matches decides how the expression is read.
+Operators are recognized in this order: `||`, `&&`, a parenthesized group, a `!` prefix, a single function call, a single variable reference, `==`, `!=`, `>=`, `<=`, `>`, `<`, `contains`. The first form that matches decides how the expression is read.
 
 ### Precedence and grouping
 
-There are **no parentheses**. Compound expressions are split on `&&` first, then each part is split on `||`. This gives the following behavior, which is **not** the usual C# precedence:
+`||` is split first, then `&&`, so `&&` binds more tightly, as in C#:
 
 | Expression | Evaluated as | Result with `approved = true`, `urgent = false` |
 |------------|--------------|-----------------------------------------------|
-| `${approved} \|\| ${urgent} && ${urgent}` | `(approved \|\| urgent) && urgent` | `false` |
-| `${urgent} && ${approved} \|\| ${approved}` | `urgent && (approved \|\| approved)` | `false` |
+| `${approved} \|\| ${urgent} && ${urgent}` | `approved \|\| (urgent && urgent)` | `true` |
+| `${urgent} && ${approved} \|\| ${approved}` | `(urgent && approved) \|\| approved` | `true` |
 
-In C#, the first expression would be `true` (`approved || (urgent && urgent)`). Use separate transitions, or rely only on `&&` and `||` chains that do not mix, when the intent matters.
+Parentheses group operands, for example `(${a} \|\| ${b}) && ${c}`. Unbalanced parentheses are an unrecognized form and throw.
 
-Operator text inside quoted strings is not protected. Splitting happens on the raw text:
+A leading `!` negates the rest of the expression, so `!${x} == 5` means `!(${x} == 5)`.
+
+Text inside **double-quoted** strings is not split on `&&`, `||`, or parentheses:
 
 ```text
-${name} == "A&&B"     → false   (split at && into  ${name} == "A  and  B"  — the left part never matches "Alice")
+${name} == "R&&D"     → true when ${name} is "R&&D"
 ```
 
-Avoid `&&`, `||`, and comparison operators inside quoted literals.
+Single-quoted literals are not protected, so `'R&&D'` is split at `&&`. Comparison operators (`==`, `>`, and so on) inside quoted literals are not protected either.
 
 ### Functions
 
@@ -179,7 +181,7 @@ if (!ExpressionEvaluator.ValidateExpression(transition.ConditionExpression, out 
 
 ## Error behavior
 
-Evaluation is designed to avoid throwing on bad data. The cases are:
+Malformed input that is not a supported form throws (see the unrecognized-form row). Otherwise, evaluation avoids throwing on bad data. The cases are:
 
 | Situation | Result |
 |-----------|--------|
@@ -193,13 +195,14 @@ Evaluation is designed to avoid throwing on bad data. The cases are:
 | Unknown function name (for example `unknown(${x})`) | `false` |
 | Wrong number of function arguments (for example `len(${a}, ${b})` or `coalesce(${a})`) | `false` |
 | Function that throws during evaluation | `false` |
-| Unbalanced `{` or `}` (for example `${a`) | `true`, but `ValidateExpression` reports an error |
-| Unrecognized form (for example `foo`) | `true`, and `ValidateExpression` reports an error |
+| Unbalanced `{` or `}` (for example `${a`) | Throws `ArgumentException`, and `ValidateExpression` reports an error |
+| Unrecognized form (for example `foo`, `${a`, or `${x} =~ 5`) | Throws `ArgumentException`. `ValidateExpression` does not report it. |
+| Empty operand next to `&&` or `\|\|` (for example `${a} &&`) | Throws `ArgumentException`. |
 | Bare `1` or `0` | `true` / `false` respectively, but `ValidateExpression` reports an error |
 
 Two points follow from this table:
 
-1. **An unrecognized expression evaluates to `true`.** A typo such as `${amont} > 100` does not fail on its own: the missing variable makes it `false`. A non-matching form such as `foo` makes it `true`. Validate expressions when workflows are loaded so that these cases are caught early.
+1. **An unrecognized expression throws.** It does not evaluate to `true`. `ConditionalBranchingService` records the error as a non-matching transition. During execution, `WorkflowExecutionService` fails the instance with the error message. When an instance resumes, the exception propagates to the caller and the instance is not marked failed. A typo such as `${amont} > 100` still does not fail on its own, because the missing variable makes it `false`. Validate expressions when workflows are loaded to catch syntax problems early.
 2. **Validation and evaluation disagree on `1` and `0`.** `Evaluate("1")` is `true`, but `ValidateExpression("1")` reports an error. Prefer `true` and `false` in definitions.
 
 `Evaluate` does not catch exceptions from the parser. It only catches exceptions from individual function calls, which turn into `false`.
@@ -221,8 +224,8 @@ Results are not cached. A condition depends on the variables in the context, so 
 
 ## Limitations
 
-- No parentheses, and no operator precedence other than the split order described above.
+- No operator precedence beyond the `||`-then-`&&` split order and the `!` rule described above.
 - No arithmetic (`+`, `-`, `*`, `/`).
 - No property access, indexers, or method calls beyond the allowlist.
-- Quoted strings cannot contain `&&`, `||`, or comparison operators reliably.
+- Only double-quoted literals protect `&&`, `||`, and parentheses. Comparison operators inside quoted literals are not protected.
 - Equality and `contains` are case-sensitive; use `upper` or `lower` to compare ignoring case.
