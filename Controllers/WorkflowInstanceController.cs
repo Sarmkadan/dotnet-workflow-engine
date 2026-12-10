@@ -13,6 +13,7 @@ using Microsoft.Extensions.DependencyInjection;
 using DotNetWorkflowEngine.Models;
 using DotNetWorkflowEngine.Services;
 using DotNetWorkflowEngine.Enums;
+using DotNetWorkflowEngine.Exceptions;
 using DotNetWorkflowEngine.Data.Context;
 
 namespace DotNetWorkflowEngine.Controllers;
@@ -65,37 +66,24 @@ public class WorkflowInstanceController : ControllerBase
 
             _logger.LogInformation("Executing workflow: {WorkflowId}", workflowId);
 
-            // Create execution context with input data
-            var executionContext = new ExecutionContext
-            {
-                WorkflowId = workflowId,
-                InstanceId = Guid.NewGuid().ToString(),
-                InputData = inputData ?? new Dictionary<string, object>(),
-                StartTime = DateTime.UtcNow,
-                ExecutedBy = User.Identity?.Name ?? "unknown"
-            };
+            var instanceId = Guid.NewGuid().ToString();
+            var startTime = DateTime.UtcNow;
+            var executedBy = User.Identity?.Name ?? "unknown";
 
             // TODO: Implement actual workflow execution
             var instance = new WorkflowInstance
             {
-                Id = executionContext.InstanceId,
+                Id = instanceId,
                 WorkflowId = workflowId,
                 Status = WorkflowStatus.Active,
-                StartTime = executionContext.StartTime,
-                ExecutedBy = executionContext.ExecutedBy
+                StartedAt = startTime,
+                InitiatedBy = executedBy
             };
 
             // Audit the execution start
-            await _auditService.LogAsync(new AuditLogEntry
-            {
-                WorkflowId = workflowId,
-                InstanceId = instance.Id,
-                Action = "INSTANCE_STARTED",
-                Details = $"Workflow instance started by {executionContext.ExecutedBy}",
-                Timestamp = DateTime.UtcNow
-            });
+            await _auditService.LogCustomEvent(instance.Id, "INSTANCE_STARTED", $"Workflow instance started by {executedBy}");
 
-            return Accepted(new { instanceId = instance.Id }, instance);
+            return Accepted(value: instance);
         }
         catch (Exception ex)
         {
@@ -214,35 +202,32 @@ public class WorkflowInstanceController : ControllerBase
     {
         try
         {
-            if (instanceId == null)
-                {
-                    return BadRequest(new { error = "Instance ID cannot be null" });
-                }
-                if (string.IsNullOrWhiteSpace(instanceId))
-                {
-                    return BadRequest(new { error = "Instance ID cannot be empty" });
-                }
+            if (string.IsNullOrWhiteSpace(instanceId))
+            {
                 return BadRequest(new { error = "Instance ID cannot be empty" });
+            }
 
             _logger.LogInformation("Retrying instance: {InstanceId}", instanceId);
 
             // Resume execution from where it failed (handles both failed and suspended instances)
             await _executionService.ResumeInstanceAsync(instanceId);
 
-            await _auditService.LogAsync(new AuditLogEntry
-            {
-                InstanceId = instanceId,
-                Action = "INSTANCE_RETRY",
-                Details = $"Instance retry initiated by {User.Identity?.Name}",
-                Timestamp = DateTime.UtcNow
-            });
+            await _auditService.LogCustomEvent(instanceId, "INSTANCE_RETRY", $"Instance retry initiated by {User.Identity?.Name}");
 
             return Accepted();
+        }
+        catch (WorkflowException ex) when (ex.ErrorCode == "INSTANCE_NOT_FOUND")
+        {
+            return NotFound(new { error = $"Instance '{instanceId}' not found" });
+        }
+        catch (StateException ex)
+        {
+            return Conflict(new { error = $"Instance is {ex.CurrentState} and cannot be retried" });
         }
         catch (Exception ex)
         {
             _logger.LogError(ex, "Error retrying instance {InstanceId}", instanceId);
-            return StatusCode(StatusCodes.Status500InternalServerError, new { error = ex.Message });
+            return StatusCode(StatusCodes.Status500InternalServerError, new { error = "An unexpected error occurred while retrying the instance" });
         }
     }
 
@@ -273,13 +258,7 @@ public class WorkflowInstanceController : ControllerBase
 
             // Terminate the instance (can terminate suspended instances too)
         _executionService.CancelInstance(instanceId, reason);
-            await _auditService.LogAsync(new AuditLogEntry
-            {
-                InstanceId = instanceId,
-                Action = "INSTANCE_TERMINATED",
-                Details = $"Instance terminated by {User.Identity?.Name}. Reason: {reason ?? "No reason provided"}",
-                Timestamp = DateTime.UtcNow
-            });
+            await _auditService.LogCustomEvent(instanceId, "INSTANCE_TERMINATED", $"Instance terminated by {User.Identity?.Name}. Reason: {reason ?? "No reason provided"}");
 
             return NoContent();
         }
@@ -353,17 +332,11 @@ public class WorkflowInstanceController : ControllerBase
 
             await _executionService.PauseInstance(instanceId, reason);
 
-            await _auditService.LogAsync(new AuditLogEntry
-            {
-                InstanceId = instanceId,
-                Action = "INSTANCE_PAUSED",
-                Details = $"Instance paused by {User.Identity?.Name ?? "unknown"}. Reason: {reason ?? "No reason provided"}",
-                Timestamp = DateTime.UtcNow
-            });
+            await _auditService.LogCustomEvent(instanceId, "INSTANCE_PAUSED", $"Instance paused by {User.Identity?.Name ?? "unknown"}. Reason: {reason ?? "No reason provided"}");
 
             return Accepted();
         }
-        catch (WorkflowException ex) when (ex.Code == "INSTANCE_NOT_FOUND")
+        catch (WorkflowException ex) when (ex.ErrorCode == "INSTANCE_NOT_FOUND")
         {
             return NotFound(new { error = $"Instance '{instanceId}' not found" });
         }
@@ -410,17 +383,11 @@ public class WorkflowInstanceController : ControllerBase
             // Use the existing ResumeInstanceAsync method from the service
             await _executionService.ResumeInstanceAsync(instanceId);
 
-            await _auditService.LogAsync(new AuditLogEntry
-            {
-                InstanceId = instanceId,
-                Action = "INSTANCE_RESUMED",
-                Details = $"Instance resumed by {User.Identity?.Name ?? "unknown"}",
-                Timestamp = DateTime.UtcNow
-            });
+            await _auditService.LogCustomEvent(instanceId, "INSTANCE_RESUMED", $"Instance resumed by {User.Identity?.Name ?? "unknown"}");
 
             return Accepted();
         }
-        catch (WorkflowException ex) when (ex.Code == "INSTANCE_NOT_FOUND")
+        catch (WorkflowException ex) when (ex.ErrorCode == "INSTANCE_NOT_FOUND")
         {
             return NotFound(new { error = $"Instance '{instanceId}' not found" });
         }
@@ -462,17 +429,11 @@ public class WorkflowInstanceController : ControllerBase
 
             _executionService.CancelInstance(instanceId, reason);
 
-            await _auditService.LogAsync(new AuditLogEntry
-            {
-                InstanceId = instanceId,
-                Action = "INSTANCE_CANCELLED",
-                Details = $"Instance cancelled by {User.Identity?.Name ?? "unknown"}. Reason: {reason ?? "No reason provided"}",
-                Timestamp = DateTime.UtcNow
-            });
+            await _auditService.LogCustomEvent(instanceId, "INSTANCE_CANCELLED", $"Instance cancelled by {User.Identity?.Name ?? "unknown"}. Reason: {reason ?? "No reason provided"}");
 
             return Accepted();
         }
-        catch (WorkflowException ex) when (ex.Code == "INSTANCE_NOT_FOUND")
+        catch (WorkflowException ex) when (ex.ErrorCode == "INSTANCE_NOT_FOUND")
         {
             return NotFound(new { error = $"Instance '{instanceId}' not found" });
         }
