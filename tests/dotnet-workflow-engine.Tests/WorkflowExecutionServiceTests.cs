@@ -132,4 +132,90 @@ public class WorkflowExecutionServiceTests
         result.Should().NotBeNull();
         result.Id.Should().Be(instance.Id);
     }
+
+    /// <summary>
+    /// Registers a Start -> MessageCatchEvent -> End workflow, starts an instance and returns it suspended on the catch event.
+    /// </summary>
+    /// <returns>The started instance, waiting for the 'PaymentConfirmed' message.</returns>
+    private async Task<WorkflowInstance> StartInstanceWaitingForMessageAsync()
+    {
+        var workflow = new Workflow
+        {
+            Id = "message-wf",
+            Name = "Message workflow",
+            Status = WorkflowStatus.Active,
+            StartActivityId = "start",
+            Activities = new List<Activity>
+            {
+                new() { Id = "start", Name = "Start", Type = "Event" },
+                new()
+                {
+                    Id = "wait",
+                    Name = "Wait for payment",
+                    Type = "MessageCatchEvent",
+                    MessageName = "PaymentConfirmed",
+                    CorrelationProperty = "orderId"
+                },
+                new() { Id = "end", Name = "End", Type = "Event" }
+            },
+            Transitions = new List<Transition>
+            {
+                new() { Id = "t1", FromActivityId = "start", ToActivityId = "wait" },
+                new() { Id = "t2", FromActivityId = "wait", ToActivityId = "end" }
+            }
+        };
+        _definitionService.AddWorkflow(workflow);
+
+        var instance = _executionService.CreateInstance(workflow.Id);
+        instance.SetContextVariable("orderId", "order-42");
+        await _executionService.StartAsync(instance.Id);
+
+        instance.Status.Should().Be(WorkflowStatus.WaitingForMessage);
+        return instance;
+    }
+
+    /// <summary>
+    /// Tests that <see cref="WorkflowExecutionService.ResumeFromMessageAsync"/> moves a workflow past its MessageCatchEvent
+    /// and runs the activities that follow it, instead of suspending on the catch event again.
+    /// </summary>
+    /// <returns>A task that represents the asynchronous test.</returns>
+    [Fact]
+    public async Task ResumeFromMessageAsync_ShouldContinuePastMessageCatchEvent()
+    {
+        // Arrange
+        var instance = await StartInstanceWaitingForMessageAsync();
+
+        // Act
+        await _executionService.ResumeFromMessageAsync(
+            instance.Id, "PaymentConfirmed", "order-42", new Dictionary<string, object?>());
+
+        // Assert
+        instance.Status.Should().NotBe(WorkflowStatus.WaitingForMessage);
+        instance.ExecutedActivities.Should().Contain("wait");
+        instance.ExecutedActivities.Should().Contain("end");
+    }
+
+    /// <summary>
+    /// Tests that <see cref="WorkflowExecutionService.ResumeFromMessageAsync"/> writes the message payload into the
+    /// instance context as <c>MessagePayload.*</c> variables.
+    /// </summary>
+    /// <returns>A task that represents the asynchronous test.</returns>
+    [Fact]
+    public async Task ResumeFromMessageAsync_ShouldExposePayloadInInstanceContext()
+    {
+        // Arrange
+        var instance = await StartInstanceWaitingForMessageAsync();
+        var payload = new Dictionary<string, object?>
+        {
+            ["amount"] = 125,
+            ["currency"] = "EUR"
+        };
+
+        // Act
+        await _executionService.ResumeFromMessageAsync(instance.Id, "PaymentConfirmed", "order-42", payload);
+
+        // Assert
+        instance.GetContextVariable("MessagePayload.amount").Should().Be(125);
+        instance.GetContextVariable("MessagePayload.currency").Should().Be("EUR");
+    }
 }

@@ -557,25 +557,27 @@ public class WorkflowExecutionService : IWorkflowInstanceQuery
         if (workflow == null)
             throw new WorkflowException($"Workflow '{instance.WorkflowId}' not found", "WORKFLOW_NOT_FOUND");
 
-        var waitingActivity = workflow.Activities.FirstOrDefault(a => a.Id == waitingActivityId);
-        if (waitingActivity == null)
+        if (!workflow.Activities.Any(a => a.Id == waitingActivityId))
             throw new WorkflowException($"Waiting activity '{waitingActivityId}' not found in workflow definition.", "ACTIVITY_NOT_FOUND");
 
-        // Inject message payload into the execution context for the resuming activity
-        var context = new ExecutionContext
-        {
-            WorkflowInstanceId = instance.Id,
-            ActivityId = waitingActivityId,
-            CorrelationId = instance.CorrelationId ?? instance.Id
-        };
+        // Make the message payload readable by downstream activities and transition conditions.
         foreach (var entry in messagePayload)
         {
-            context.SetActivityInput($"MessagePayload.{entry.Key}", entry.Value);
+            instance.SetContextVariable($"MessagePayload.{entry.Key}", entry.Value);
         }
 
-        // Re-execute the waiting activity to process the message and continue the workflow
-        // The MessageCatchEvent activity will now act as a no-op and transition to the next
-        await ExecuteActivityAsync(instance, waitingActivityId);
+        // The MessageCatchEvent has received its message, so it is complete. Record it and
+        // continue along its outgoing transitions instead of suspending on it again.
+        instance.RecordActivityExecution(waitingActivityId);
+        var waitingResult = new ActivityResult(waitingActivityId);
+        waitingResult.SetSuccess(new Dictionary<string, object?>());
+        await _auditService.LogActivityCompleted(instance.Id, waitingActivityId, waitingResult);
+
+        var nextActivities = ResolveNextActivities(workflow, waitingActivityId, instance);
+        foreach (var next in nextActivities)
+        {
+            await ExecuteActivityAsync(instance, next.Id);
+        }
     }
 
     /// <summary>
