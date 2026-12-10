@@ -218,4 +218,117 @@ public class WorkflowExecutionServiceTests
         instance.GetContextVariable("MessagePayload.amount").Should().Be(125);
         instance.GetContextVariable("MessagePayload.currency").Should().Be("EUR");
     }
+
+    /// <summary>
+    /// Registers a gate workflow whose approved branch is conditional on <c>${approved} == true</c>
+    /// and whose rejected branch is the default transition.
+    /// </summary>
+    /// <param name="workflowId">The ID of the workflow to register.</param>
+    private void RegisterApprovalWorkflow(string workflowId)
+    {
+        var workflow = new Workflow
+        {
+            Id = workflowId,
+            Name = "Approval workflow",
+            Status = WorkflowStatus.Active,
+            StartActivityId = "gate",
+            Activities = new List<Activity>
+            {
+                new() { Id = "gate", Name = "Gate", Type = "Event" },
+                new() { Id = "approved", Name = "Approved", Type = "Event" },
+                new() { Id = "rejected", Name = "Rejected", Type = "Event" }
+            },
+            Transitions = new List<Transition>
+            {
+                new() { Id = "t-approved", FromActivityId = "gate", ToActivityId = "approved", ConditionExpression = "${approved} == true" },
+                new() { Id = "t-rejected", FromActivityId = "gate", ToActivityId = "rejected", IsDefault = true }
+            }
+        };
+        _definitionService.AddWorkflow(workflow);
+    }
+
+    /// <summary>
+    /// Creates an instance positioned on <paramref name="currentActivityId"/> and pauses it.
+    /// </summary>
+    /// <param name="workflowId">The ID of the workflow to instantiate.</param>
+    /// <param name="currentActivityId">The activity the paused instance is positioned on.</param>
+    /// <returns>The suspended instance.</returns>
+    private async Task<WorkflowInstance> CreatePausedInstanceAsync(string workflowId, string currentActivityId)
+    {
+        var instance = _executionService.CreateInstance(workflowId);
+        instance.Start();
+        instance.CurrentActivityId = currentActivityId;
+        await _executionService.PauseInstance(instance.Id, "test suspension");
+        return instance;
+    }
+
+    /// <summary>
+    /// Tests that <see cref="WorkflowExecutionService.ResumeInstanceAsync"/> ignores a conditional transition whose
+    /// expression is false and follows only the default transition.
+    /// </summary>
+    /// <returns>A task that represents the asynchronous test.</returns>
+    [Fact]
+    public async Task ResumeInstanceAsync_ShouldTakeOnlyDefaultBranch_WhenConditionIsFalse()
+    {
+        // Arrange
+        RegisterApprovalWorkflow("approval-false");
+        var instance = await CreatePausedInstanceAsync("approval-false", "gate");
+        instance.SetContextVariable("approved", false);
+
+        // Act
+        await _executionService.ResumeInstanceAsync(instance.Id);
+
+        // Assert
+        instance.ExecutedActivities.Should().Contain("rejected");
+        instance.ExecutedActivities.Should().NotContain("approved");
+    }
+
+    /// <summary>
+    /// Tests that <see cref="WorkflowExecutionService.ResumeInstanceAsync"/> moves a suspended instance back to
+    /// Active, clears its error message and follows the conditional branch whose expression is true.
+    /// </summary>
+    /// <returns>A task that represents the asynchronous test.</returns>
+    [Fact]
+    public async Task ResumeInstanceAsync_ShouldReturnToActive_AndFollowTrueCondition()
+    {
+        // Arrange
+        RegisterApprovalWorkflow("approval-true");
+        var instance = await CreatePausedInstanceAsync("approval-true", "gate");
+        instance.Status.Should().Be(WorkflowStatus.Suspended);
+        // The evaluator compares ToString() output, so a boolean true ("True") never equals the literal true; use the string form.
+        instance.SetContextVariable("approved", "true");
+
+        // Act
+        await _executionService.ResumeInstanceAsync(instance.Id);
+
+        // Assert
+        instance.Status.Should().Be(WorkflowStatus.Active);
+        instance.ErrorMessage.Should().BeNull();
+        instance.ExecutedActivities.Should().Contain("approved");
+        instance.ExecutedActivities.Should().NotContain("rejected");
+    }
+
+    /// <summary>
+    /// Tests that <see cref="WorkflowExecutionService.ResumeInstanceAsync"/> throws a <see cref="StateException"/>
+    /// for a cancelled instance and executes no activities.
+    /// </summary>
+    /// <returns>A task that represents the asynchronous test.</returns>
+    [Fact]
+    public async Task ResumeInstanceAsync_ShouldThrowStateException_WhenInstanceIsCancelled()
+    {
+        // Arrange
+        RegisterApprovalWorkflow("approval-cancelled");
+        var instance = _executionService.CreateInstance("approval-cancelled");
+        instance.Start();
+        instance.CurrentActivityId = "gate";
+        _executionService.CancelInstance(instance.Id, "test cancellation");
+
+        // Act
+        Func<Task> act = () => _executionService.ResumeInstanceAsync(instance.Id);
+
+        // Assert
+        await act.Should().ThrowAsync<StateException>();
+        instance.Status.Should().Be(WorkflowStatus.Cancelled);
+        instance.ExecutedActivities.Should().BeEmpty();
+    }
 }

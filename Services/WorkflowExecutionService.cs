@@ -466,7 +466,8 @@ public class WorkflowExecutionService : IWorkflowInstanceQuery
     /// <param name="instanceId">The ID of the workflow instance to resume.</param>
     /// <returns>A task that represents the asynchronous resume operation.</returns>
     /// <exception cref="ArgumentException">Thrown when <paramref name="instanceId"/> is null, empty, or consists only of white-space characters.</exception>
-    /// <exception cref="WorkflowException">Thrown when the instance, its current activity, or its workflow start activity is not found.</exception>
+    /// <exception cref="WorkflowException">Thrown when the instance, its current activity, or its workflow is not found.</exception>
+    /// <exception cref="StateException">Thrown when the instance is cancelled, archived, or waiting for a message.</exception>
     public async Task ResumeInstanceAsync(string instanceId)
     {
         ArgumentNullException.ThrowIfNull(instanceId);
@@ -478,16 +479,26 @@ public class WorkflowExecutionService : IWorkflowInstanceQuery
         if (instance == null)
             throw new WorkflowException($"Instance '{instanceId}' not found", "INSTANCE_NOT_FOUND");
 
+        if (instance.Status is WorkflowStatus.Cancelled or WorkflowStatus.Archived or WorkflowStatus.WaitingForMessage)
+            throw new StateException($"Instance '{instanceId}' cannot be resumed while {instance.Status}.", instance.Status.ToString(), "Suspended or Active", instanceId);
+
         if (instance.CurrentActivityId == null)
             throw new WorkflowException("Instance has no current activity", "NO_CURRENT_ACTIVITY");
 
-        await _auditService.LogInstanceResumed(instanceId);
         var workflow = _definitionService.GetWorkflow(instance.WorkflowId);
-        if (workflow?.StartActivityId == null)
-            throw new WorkflowException("Workflow has no start activity", "NO_START_ACTIVITY");
+        if (workflow == null)
+            throw new WorkflowException($"Workflow '{instance.WorkflowId}' not found", "WORKFLOW_NOT_FOUND");
 
-        // Continue with next activities
-        var nextActivities = workflow.GetNextActivities(instance.CurrentActivityId);
+        if (!instance.IsActive())
+        {
+            instance.TransitionTo(WorkflowStatus.Active);
+            instance.ErrorMessage = null;
+        }
+
+        await _auditService.LogInstanceResumed(instanceId);
+
+        // Continue along the outgoing transitions of the current activity, honouring conditions and the default branch.
+        var nextActivities = ResolveNextActivities(workflow, instance.CurrentActivityId, instance);
         foreach (var activity in nextActivities)
         {
             await ExecuteActivityAsync(instance, activity.Id);
