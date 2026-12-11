@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 using System.Threading.Tasks;
 using DotNetWorkflowEngine.Controllers;
 using DotNetWorkflowEngine.Data.Repositories;
@@ -117,5 +118,100 @@ public class WorkflowInstanceControllerTests
 
         // Assert
         result.Should().BeOfType<BadRequestObjectResult>();
+    }
+
+    /// <summary>
+    /// Registers an active workflow whose only activity is an event that needs no handler,
+    /// so that <see cref="WorkflowInstanceController.ExecuteWorkflow(string, Dictionary{string, object}?)"/>
+    /// can run it to completion.
+    /// </summary>
+    /// <param name="workflowId">The ID of the workflow to register.</param>
+    /// <param name="status">The status of the registered workflow.</param>
+    private void RegisterExecutableWorkflow(string workflowId, WorkflowStatus status)
+    {
+        _definitionService.AddWorkflow(new Workflow
+        {
+            Id = workflowId,
+            Name = "Executable workflow",
+            Status = status,
+            StartActivityId = StartActivityId,
+            Activities = new List<Activity>
+            {
+                new() { Id = StartActivityId, Name = "Start", Type = "Event" }
+            }
+        });
+    }
+
+    /// <summary>
+    /// Tests that the instance ID returned by <c>ExecuteWorkflow</c> can be retrieved through <c>GetInstance</c>.
+    /// </summary>
+    /// <returns>A task that represents the asynchronous test.</returns>
+    [Fact]
+    public async Task ExecuteWorkflow_ShouldReturnInstanceRetrievableById_WhenWorkflowIsActive()
+    {
+        // Arrange
+        RegisterExecutableWorkflow("execute-workflow", WorkflowStatus.Active);
+
+        // Act
+        var executeResult = await _controller.ExecuteWorkflow("execute-workflow");
+        var instance = executeResult.Should().BeOfType<AcceptedResult>().Subject.Value.Should().BeOfType<WorkflowInstance>().Subject;
+        var getResult = await _controller.GetInstance(instance.Id);
+
+        // Assert
+        instance.WorkflowId.Should().Be("execute-workflow");
+        getResult.Should().BeOfType<OkObjectResult>()
+            .Which.Value.Should().BeOfType<WorkflowInstance>()
+            .Which.Id.Should().Be(instance.Id);
+    }
+
+    /// <summary>
+    /// Tests that <c>ExecuteWorkflow</c> returns 404 Not Found when no workflow exists with the given ID.
+    /// </summary>
+    /// <returns>A task that represents the asynchronous test.</returns>
+    [Fact]
+    public async Task ExecuteWorkflow_ShouldReturnNotFound_WhenWorkflowIsUnknown()
+    {
+        // Act
+        var result = await _controller.ExecuteWorkflow("unknown-workflow");
+
+        // Assert
+        result.Should().BeOfType<NotFoundObjectResult>();
+    }
+
+    /// <summary>
+    /// Tests that <c>ExecuteWorkflow</c> returns 409 Conflict when the workflow is not active.
+    /// </summary>
+    /// <returns>A task that represents the asynchronous test.</returns>
+    [Fact]
+    public async Task ExecuteWorkflow_ShouldReturnConflict_WhenWorkflowIsDraft()
+    {
+        // Arrange
+        RegisterExecutableWorkflow("draft-workflow", WorkflowStatus.Draft);
+
+        // Act
+        var result = await _controller.ExecuteWorkflow("draft-workflow");
+
+        // Assert
+        result.Should().BeOfType<ConflictObjectResult>();
+    }
+
+    /// <summary>
+    /// Tests that the input data passed to <c>ExecuteWorkflow</c> is copied into the instance context.
+    /// </summary>
+    /// <returns>A task that represents the asynchronous test.</returns>
+    [Fact]
+    public async Task ExecuteWorkflow_ShouldCopyInputDataIntoInstanceContext()
+    {
+        // Arrange
+        RegisterExecutableWorkflow("input-workflow", WorkflowStatus.Active);
+        var inputData = new Dictionary<string, object> { ["amount"] = 42, ["customer"] = "acme" };
+
+        // Act
+        var result = await _controller.ExecuteWorkflow("input-workflow", inputData);
+        var instance = result.Should().BeOfType<AcceptedResult>().Subject.Value.Should().BeOfType<WorkflowInstance>().Subject;
+
+        // Assert
+        instance.Context.Should().ContainKey("amount").WhoseValue.Should().Be(42);
+        instance.Context.Should().ContainKey("customer").WhoseValue.Should().Be("acme");
     }
 }

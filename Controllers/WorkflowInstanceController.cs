@@ -50,10 +50,23 @@ public class WorkflowInstanceController : ControllerBase
     /// WorkflowInstance record and begins execution. Returns 202 Accepted with
     /// the instance details and execution status.
     /// </summary>
+    /// <remarks>
+    /// Execution is synchronous: the instance is created through
+    /// <see cref="WorkflowExecutionService.CreateInstance(string, string?, string?)"/>, each entry of
+    /// <paramref name="inputData"/> is copied into its context with
+    /// <see cref="WorkflowInstance.SetContextVariable(string, object?)"/>, and then
+    /// <see cref="WorkflowExecutionService.StartAsync(string)"/> runs the workflow to completion,
+    /// suspension or failure before the response is written. The response body is the instance
+    /// as it stands after that run, and its <c>Id</c> can be passed to <c>GET {instanceId}</c>.
+    /// The instance start is audited by the execution service. The request is not queued through
+    /// <c>IWorkflowJobProcessor</c>. Returns 404 when the workflow does not exist, 409 when it is
+    /// not active, and 500 for any other failure.
+    /// </remarks>
     [HttpPost("{workflowId}/execute")]
     [ProducesResponseType(typeof(WorkflowInstance), StatusCodes.Status202Accepted)]
     [ProducesResponseType(StatusCodes.Status404NotFound)]
     [ProducesResponseType(StatusCodes.Status400BadRequest)]
+    [ProducesResponseType(StatusCodes.Status409Conflict)]
     [ProducesResponseType(StatusCodes.Status500InternalServerError)]
     public async Task<IActionResult> ExecuteWorkflow(
         string workflowId,
@@ -66,24 +79,25 @@ public class WorkflowInstanceController : ControllerBase
 
             _logger.LogInformation("Executing workflow: {WorkflowId}", workflowId);
 
-            var instanceId = Guid.NewGuid().ToString();
-            var startTime = DateTime.UtcNow;
-            var executedBy = User.Identity?.Name ?? "unknown";
+            var instance = _executionService.CreateInstance(workflowId, null, User.Identity?.Name);
 
-            // TODO: Implement actual workflow execution
-            var instance = new WorkflowInstance
+            if (inputData != null)
             {
-                Id = instanceId,
-                WorkflowId = workflowId,
-                Status = WorkflowStatus.Active,
-                StartedAt = startTime,
-                InitiatedBy = executedBy
-            };
+                foreach (var (key, value) in inputData)
+                    instance.SetContextVariable(key, value);
+            }
 
-            // Audit the execution start
-            await _auditService.LogCustomEvent(instance.Id, "INSTANCE_STARTED", $"Workflow instance started by {executedBy}");
+            await _executionService.StartAsync(instance.Id);
 
             return Accepted(value: instance);
+        }
+        catch (WorkflowException ex) when (ex.ErrorCode == "WORKFLOW_NOT_FOUND")
+        {
+            return NotFound(new { error = $"Workflow '{workflowId}' not found" });
+        }
+        catch (StateException ex)
+        {
+            return Conflict(new { error = $"Workflow is {ex.CurrentState} and cannot be executed" });
         }
         catch (Exception ex)
         {
@@ -112,12 +126,10 @@ public class WorkflowInstanceController : ControllerBase
                 {
                     return BadRequest(new { error = "Instance ID cannot be empty" });
                 }
-                return BadRequest(new { error = "Instance ID cannot be empty" });
 
             _logger.LogInformation("Retrieving instance: {InstanceId}", instanceId);
 
-            // TODO: Implement instance retrieval from repository
-            var instance = await Task.FromResult<WorkflowInstance?>(null);
+            var instance = await Task.FromResult(_executionService.GetInstance(instanceId));
 
             if (instance == null)
                 return NotFound(new { error = $"Instance '{instanceId}' not found" });
