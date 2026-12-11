@@ -182,6 +182,37 @@ public class MessageEventServiceTests
     }
 
     [Fact]
+    public async Task PublishMessageAsync_WhenResumeThrows_WritesResumeFailureAuditEvent()
+    {
+        var (service, _, executionMock, auditMock) = CreateServices();
+        var instance = new WorkflowInstance("wf-1");
+        instance.Status = WorkflowStatus.WaitingForMessage;
+        instance.SetContextVariable("WaitingForMessageName", "OrderApproved");
+
+        executionMock.Setup(e => e.GetInstancesByCorrelation("corr-1"))
+            .Returns(new List<WorkflowInstance> { instance });
+        executionMock.Setup(e => e.ResumeFromMessageAsync(
+            It.IsAny<string>(),
+            It.IsAny<string>(),
+            It.IsAny<string>(),
+            It.IsAny<Dictionary<string, object?>>()))
+            .ThrowsAsync(new InvalidOperationException("Resume failed"));
+
+        var act = () => service.PublishMessageAsync(CreateMessage());
+        await act.Should().ThrowAsync<InvalidOperationException>();
+
+        auditMock.Verify(
+            a => a.LogCustomEvent(
+                instance.Id,
+                "MessageResumeFailed",
+                It.Is<string>(d => d.Contains("OrderApproved") && d.Contains("corr-1") && d.Contains("Resume failed")),
+                "Error",
+                It.IsAny<string?>()),
+            Times.Once);
+        executionMock.Verify(e => e.FailInstance(instance.Id, It.IsAny<string>()), Times.Once);
+    }
+
+    [Fact]
     public async Task PublishMessageAsync_PreservesPayloadInEvent()
     {
         var (service, eventBusMock, executionMock, _) = CreateServices();

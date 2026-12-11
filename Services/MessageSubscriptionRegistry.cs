@@ -46,7 +46,7 @@ public class MessageSubscriptionRegistry
 
         if (_waitingInstances.TryGetValue(correlationKey, out var correlationDict))
         {
-            return correlationDict.TryRemove(messageName, out var existingInstanceId) && existingInstanceId == instanceId;
+            return correlationDict.TryRemove(new KeyValuePair<string, string>(messageName, instanceId));
         }
 
         return false;
@@ -86,10 +86,7 @@ public class MessageSubscriptionRegistry
         {
             foreach (var messageName in correlationDict.Keys.ToList())
             {
-                if (correlationDict.TryGetValue(messageName, out var existingInstanceId) && existingInstanceId == instanceId)
-                {
-                    correlationDict.TryRemove(messageName, out _);
-                }
+                correlationDict.TryRemove(new KeyValuePair<string, string>(messageName, instanceId));
             }
         }
     }
