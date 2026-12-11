@@ -134,11 +134,14 @@ public class WorkflowJobProcessor : BackgroundService, IWorkflowJobProcessor
     /// </summary>
     private const double RetryBackoffBaseSeconds = 2;
 
-    private readonly Queue<WorkflowJob> _jobQueue = new();
+    // Ordered by when a job becomes due, then by priority rank. The earliest due job is always at the top,
+    // so a job scheduled in the future can never hide a job that is already due.
+    private readonly PriorityQueue<WorkflowJob, (DateTime DueAt, int PriorityRank)> _jobQueue = new();
     private readonly ILogger<WorkflowJobProcessor> _logger;
     private readonly IServiceProvider _serviceProvider;
     private readonly JobProcessorStats _stats = new();
     private readonly object _queueLock = new();
+    private readonly object _statsLock = new();
 
     /// <summary>
     /// Initializes a new instance of the <see cref="WorkflowJobProcessor"/> class.
@@ -167,7 +170,7 @@ public class WorkflowJobProcessor : BackgroundService, IWorkflowJobProcessor
 
         lock (_queueLock)
         {
-            _jobQueue.Enqueue(job);
+            _jobQueue.Enqueue(job, (job.ScheduledFor ?? job.CreatedAt, GetPriorityRank(job.Priority)));
             _logger.LogInformation(
                 "Job enqueued: {JobId} for workflow {WorkflowId}. Queue depth: {QueueCount}",
                 job.Id,
@@ -194,7 +197,17 @@ public class WorkflowJobProcessor : BackgroundService, IWorkflowJobProcessor
     /// </summary>
     public Task<JobProcessorStats> GetStatsAsync()
     {
-        return Task.FromResult(_stats);
+        lock (_statsLock)
+        {
+            return Task.FromResult(new JobProcessorStats
+            {
+                TotalProcessed = _stats.TotalProcessed,
+                TotalFailed = _stats.TotalFailed,
+                TotalRetried = _stats.TotalRetried,
+                LastProcessedAt = _stats.LastProcessedAt,
+                AvgProcessingTime = _stats.AvgProcessingTime
+            });
+        }
     }
 
     /// <summary>
@@ -209,7 +222,7 @@ public class WorkflowJobProcessor : BackgroundService, IWorkflowJobProcessor
         {
             while (!stoppingToken.IsCancellationRequested)
             {
-                await ProcessQueueAsync(stoppingToken);
+                await ProcessDueJobsAsync();
                 await Task.Delay(QueuePollIntervalMs, stoppingToken);
             }
         }
@@ -225,29 +238,48 @@ public class WorkflowJobProcessor : BackgroundService, IWorkflowJobProcessor
     }
 
     /// <summary>
-    /// Processes one job from the queue if available.
+    /// Maps a job priority to a sort rank: lower values run first.
     /// </summary>
-    private async Task ProcessQueueAsync(CancellationToken cancellationToken)
+    private static int GetPriorityRank(string? priority)
     {
-        WorkflowJob? job = null;
+        return priority?.ToLowerInvariant() switch
+        {
+            "high" => 0,
+            "low" => 2,
+            _ => 1
+        };
+    }
+
+    /// <summary>
+    /// Removes every job that is due at the current time and processes them. Jobs due in the same tick
+    /// run in priority order. Jobs scheduled for later stay in the queue and do not delay due jobs.
+    /// </summary>
+    private async Task ProcessDueJobsAsync()
+    {
+        var now = DateTime.UtcNow;
+        var dueJobs = new List<WorkflowJob>();
 
         lock (_queueLock)
         {
-            if (_jobQueue.Count > 0)
-                job = _jobQueue.Dequeue();
+            while (_jobQueue.TryPeek(out _, out var key) && key.DueAt <= now
+                && _jobQueue.TryDequeue(out var job, out _))
+            {
+                dueJobs.Add(job);
+            }
         }
 
-        if (job == null)
-            return;
-
-        // Skip jobs scheduled for the future
-        if (job.ScheduledFor.HasValue && job.ScheduledFor > DateTime.UtcNow)
+        foreach (var job in dueJobs.OrderBy(j => GetPriorityRank(j.Priority)))
         {
-            // Re-queue for later processing
-            await EnqueueAsync(job);
-            return;
+            await ProcessJobAsync(job);
         }
+    }
 
+    /// <summary>
+    /// Executes one job. The first attempt creates an instance seeded with the job's input data;
+    /// retries resume that same instance.
+    /// </summary>
+    private async Task ProcessJobAsync(WorkflowJob job)
+    {
         try
         {
             var startTime = DateTime.UtcNow;
@@ -257,18 +289,35 @@ public class WorkflowJobProcessor : BackgroundService, IWorkflowJobProcessor
                 throw new InvalidOperationException($"Job '{job.Id}' has no workflow ID to execute");
 
             var executionService = _serviceProvider.GetRequiredService<WorkflowExecutionService>();
-            var instance = executionService.CreateInstance(job.WorkflowId, initiatedBy: "WorkflowJobProcessor");
-            job.InstanceId = instance.Id;
-            await executionService.StartAsync(instance.Id);
+            if (job.InstanceId == null)
+            {
+                var instance = executionService.CreateInstance(job.WorkflowId, initiatedBy: "WorkflowJobProcessor");
+                job.InstanceId = instance.Id;
+
+                if (job.InputData != null)
+                {
+                    foreach (var kvp in job.InputData)
+                        instance.SetContextVariable(kvp.Key, kvp.Value);
+                }
+
+                await executionService.StartAsync(instance.Id);
+            }
+            else
+            {
+                await executionService.ResumeInstanceAsync(job.InstanceId);
+            }
 
             var processingTime = DateTime.UtcNow - startTime;
-            _stats.TotalProcessed++;
-            _stats.LastProcessedAt = DateTime.UtcNow;
+            lock (_statsLock)
+            {
+                _stats.TotalProcessed++;
+                _stats.LastProcessedAt = DateTime.UtcNow;
 
-            // Update average processing time
-            _stats.AvgProcessingTime = TimeSpan.FromMilliseconds(
-                (_stats.AvgProcessingTime.TotalMilliseconds * (_stats.TotalProcessed - 1) + processingTime.TotalMilliseconds)
-                / _stats.TotalProcessed);
+                // Update average processing time
+                _stats.AvgProcessingTime = TimeSpan.FromMilliseconds(
+                    (_stats.AvgProcessingTime.TotalMilliseconds * (_stats.TotalProcessed - 1) + processingTime.TotalMilliseconds)
+                    / _stats.TotalProcessed);
+            }
 
             _logger.LogInformation(
                 "Job completed: {JobId} in {ProcessingTime}ms",
@@ -282,7 +331,9 @@ public class WorkflowJobProcessor : BackgroundService, IWorkflowJobProcessor
             job.RetryCount++;
             if (job.RetryCount < MaxRetries)
             {
-                _stats.TotalRetried++;
+                lock (_statsLock)
+                    _stats.TotalRetried++;
+
                 // Exponential backoff: delay before retry
                 job.ScheduledFor = DateTime.UtcNow.AddSeconds(Math.Pow(RetryBackoffBaseSeconds, job.RetryCount));
                 await EnqueueAsync(job);
@@ -294,7 +345,9 @@ public class WorkflowJobProcessor : BackgroundService, IWorkflowJobProcessor
             }
             else
             {
-                _stats.TotalFailed++;
+                lock (_statsLock)
+                    _stats.TotalFailed++;
+
                 _logger.LogError(
                     "Job {JobId} failed after {RetryCount} retries",
                     job.Id,
