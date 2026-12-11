@@ -285,7 +285,8 @@ public class WorkflowExecutionServiceTests
 
     /// <summary>
     /// Tests that <see cref="WorkflowExecutionService.ResumeInstanceAsync"/> moves a suspended instance back to
-    /// Active, clears its error message and follows the conditional branch whose expression is true.
+    /// Active, clears its error message, follows the conditional branch whose expression is true and, because that
+    /// branch is the last step, completes the instance.
     /// </summary>
     /// <returns>A task that represents the asynchronous test.</returns>
     [Fact]
@@ -302,7 +303,7 @@ public class WorkflowExecutionServiceTests
         await _executionService.ResumeInstanceAsync(instance.Id);
 
         // Assert
-        instance.Status.Should().Be(WorkflowStatus.Active);
+        instance.Status.Should().Be(WorkflowStatus.Archived);
         instance.ErrorMessage.Should().BeNull();
         instance.ExecutedActivities.Should().Contain("approved");
         instance.ExecutedActivities.Should().NotContain("rejected");
@@ -330,6 +331,110 @@ public class WorkflowExecutionServiceTests
         await act.Should().ThrowAsync<StateException>();
         instance.Status.Should().Be(WorkflowStatus.Cancelled);
         instance.ExecutedActivities.Should().BeEmpty();
+    }
+
+    /// <summary>
+    /// Tests that <see cref="WorkflowExecutionService.StartAsync(string)"/> completes a linear workflow once its last
+    /// activity has run, so the instance is archived without an error and counted as completed.
+    /// </summary>
+    /// <returns>A task that represents the asynchronous test.</returns>
+    [Fact]
+    public async Task StartAsync_ShouldCompleteInstance_WhenLinearWorkflowFinishes()
+    {
+        // Arrange
+        var workflow = new Workflow
+        {
+            Id = "linear-wf",
+            Name = "Linear workflow",
+            Status = WorkflowStatus.Active,
+            StartActivityId = "first",
+            Activities = new List<Activity>
+            {
+                new() { Id = "first", Name = "First", Type = "Event" },
+                new() { Id = "second", Name = "Second", Type = "Event" },
+                new() { Id = "third", Name = "Third", Type = "Event" }
+            },
+            Transitions = new List<Transition>
+            {
+                new() { Id = "t1", FromActivityId = "first", ToActivityId = "second" },
+                new() { Id = "t2", FromActivityId = "second", ToActivityId = "third" }
+            }
+        };
+        _definitionService.AddWorkflow(workflow);
+        var instance = _executionService.CreateInstance(workflow.Id);
+
+        // Act
+        await _executionService.StartAsync(instance.Id);
+
+        // Assert
+        instance.Status.Should().Be(WorkflowStatus.Archived);
+        instance.ErrorMessage.Should().BeNull();
+        instance.CompletedAt.Should().NotBeNull();
+        instance.ExecutedActivities.Should().Equal("first", "second", "third");
+        _executionService.GetStatistics().Completed.Should().Be(1);
+    }
+
+    /// <summary>
+    /// Tests that <see cref="WorkflowExecutionService.StartAsync(string)"/> leaves an instance waiting on a
+    /// MessageCatchEvent in WaitingForMessage and does not count it as completed.
+    /// </summary>
+    /// <returns>A task that represents the asynchronous test.</returns>
+    [Fact]
+    public async Task StartAsync_ShouldKeepInstanceWaitingForMessage_WhenCatchEventIsReached()
+    {
+        // Arrange & Act
+        var instance = await StartInstanceWaitingForMessageAsync();
+
+        // Assert
+        instance.Status.Should().Be(WorkflowStatus.WaitingForMessage);
+        instance.CompletedAt.Should().BeNull();
+        _executionService.GetStatistics().Completed.Should().Be(0);
+    }
+
+    /// <summary>
+    /// Tests that <see cref="WorkflowExecutionService.StartAsync(string)"/> suspends an instance whose activity fails,
+    /// records the error message, rethrows the failure and does not complete the instance.
+    /// </summary>
+    /// <returns>A task that represents the asynchronous test.</returns>
+    [Fact]
+    public async Task StartAsync_ShouldSuspendInstanceWithError_WhenActivityFails()
+    {
+        // Arrange
+        _activityService.RegisterHandler("failing", new FailingHandler());
+        var workflow = new Workflow
+        {
+            Id = "failing-wf",
+            Name = "Failing workflow",
+            Status = WorkflowStatus.Active,
+            StartActivityId = "boom",
+            Activities = new List<Activity>
+            {
+                new() { Id = "boom", Name = "Boom", Type = "Task", HandlerType = "failing" }
+            }
+        };
+        _definitionService.AddWorkflow(workflow);
+        var instance = _executionService.CreateInstance(workflow.Id);
+
+        // Act
+        Func<Task> act = () => _executionService.StartAsync(instance.Id);
+
+        // Assert
+        await act.Should().ThrowAsync<ActivityException>();
+        instance.Status.Should().Be(WorkflowStatus.Suspended);
+        instance.ErrorMessage.Should().NotBeNullOrEmpty();
+        instance.CompletedAt.Should().BeNull();
+        _executionService.GetStatistics().Completed.Should().Be(0);
+    }
+
+    /// <summary>
+    /// Handler that always throws, used to simulate a failing activity.
+    /// </summary>
+    private sealed class FailingHandler : ActivityService.IActivityHandler
+    {
+        public Task<Dictionary<string, object?>> ExecuteAsync(Activity activity, DotNetWorkflowEngine.Models.ExecutionContext context)
+        {
+            throw new InvalidOperationException("Simulated activity failure");
+        }
     }
 
     /// <summary>

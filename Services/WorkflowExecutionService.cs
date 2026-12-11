@@ -176,8 +176,29 @@ public class WorkflowExecutionService : IWorkflowInstanceQuery
 
         // Execute start activity
         await ExecuteActivityAsync(instance, workflow.StartActivityId);
+        await CompleteIfFinishedAsync(instance);
 
         return instance;
+    }
+
+    /// <summary>
+    /// Completes an instance once a top-level execution run has returned with nothing left to run.
+    /// Instances that are suspended, waiting for a message, or still have running activities are left unchanged.
+    /// </summary>
+    /// <param name="instance">The instance whose top-level <see cref="ExecuteActivityAsync"/> call has returned.</param>
+    private async Task CompleteIfFinishedAsync(WorkflowInstance instance)
+    {
+        if (!instance.IsActive())
+            return;
+
+        bool hasActiveActivities;
+        lock (instance.ActiveActivities)
+            hasActiveActivities = instance.ActiveActivities.Count > 0;
+        if (hasActiveActivities)
+            return;
+
+        instance.Complete();
+        await _auditService.LogInstanceCompleted(instance.Id);
     }
 
     /// <summary>
@@ -503,6 +524,7 @@ public class WorkflowExecutionService : IWorkflowInstanceQuery
         {
             await ExecuteActivityAsync(instance, activity.Id);
         }
+        await CompleteIfFinishedAsync(instance);
     }
 
     /// <summary>
